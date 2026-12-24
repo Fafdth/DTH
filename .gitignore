@@ -5,11 +5,12 @@ __pycache__/
 .pytest_cache/
 .env
 .env.*
-runs/
-assets/
-data/
-datasets/
-checkpoints/
+# Allow shared storage to be mounted or symlinked at the repository root.
+/runs
+/assets
+/data
+/datasets
+/checkpoints
 verification/
 *.log
 *.out
