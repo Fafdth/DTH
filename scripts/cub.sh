@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Single-process CUB launcher. Run from the repository root on an allocated node.
+set -euo pipefail
+
+action=${1:-smoke}
+model=${2:-vit}
+case "$action" in
+    smoke|train|resume|eval) ;;
+    *) echo "Usage: bash scripts/cub.sh [smoke|train|resume|eval] [vit|local|paired]" >&2; exit 2 ;;
+esac
+case "$model" in
+    vit|local|paired) ;;
+    *) echo "Choose vit, local or paired." >&2; exit 2 ;;
+esac
+if (( $# > 2 )); then
+    echo "For other options, use python -m lrfgvc directly." >&2
+    exit 2
+fi
+
+root=${DATA_ROOT:-assets/CUB_200_2011}
+weights=${WEIGHTS:-assets/ViT-B_16.npz}
+device=${DEVICE:-cuda}
+run=${OUT:-runs/cub-28-$model}
+config="configs/$model.yaml"
+common=(--root "$root" --workers "${WORKERS:-4}" --device "$device")
+
+if [[ "$device" == cuda* ]]; then
+    python - "$device" <<'PY'
+import sys
+import torch
+
+if not torch.cuda.is_available():
+    sys.exit("CUDA unavailable. Check GPU allocation and your PyTorch build.")
+print("PyTorch", torch.__version__, "CUDA", torch.version.cuda, torch.cuda.get_device_name(sys.argv[1]))
+PY
+fi
+
+case "$action" in
+    smoke)
+        python -m lrfgvc check --root "$root" --config "$config"
+        mkdir -p "$run"
+        smoke_dir=$(mktemp -d "$run/smoke-XXXXXX")
+        echo "Writing smoke results to $smoke_dir"
+        python -u -m lrfgvc smoke "${common[@]}" --weights "$weights" \
+            --config "$config" --out "$smoke_dir" --set batch=2 accum=1
+        ;;
+    train)
+        python -u -m lrfgvc train "${common[@]}" --weights "$weights" \
+            --config "$config" --out "$run/train"
+        ;;
+    resume)
+        python -u -m lrfgvc train "${common[@]}" --out "$run/train" --resume
+        ;;
+    eval)
+        python -u -m lrfgvc eval "${common[@]}" --split val \
+            --checkpoint "$run/train/best.pt" --out "$run/val"
+        ;;
+esac

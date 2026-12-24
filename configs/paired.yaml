@@ -1,0 +1,14 @@
+# Proposed cross-view margin weighting. Override second to equal low for a phase-only ablation.
+low: 28
+second: 56
+shift: 0.25
+parts: 4
+middle: 6
+topk: 4
+refine: true
+aux: 0.5
+diversity: 1.0
+alignment: stable
+align_weight: 0.5
+batch: 8
+accum: 2

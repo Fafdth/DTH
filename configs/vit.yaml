@@ -1,0 +1,9 @@
+# ImageNet-21K ViT-B/16, one LR view, cross-entropy only
+dataset: cub
+low: 28
+size: 224
+batch: 16
+lr: 0.03
+weight_decay: 0.0001
+epochs: 50
+warmup: 5
