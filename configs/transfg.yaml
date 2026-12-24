@@ -1,0 +1,12 @@
+# TransFG B/16 with the upstream overlapping patch setting on the DTH CUB split.
+arch: transfg
+patch_stride: 12
+dataset: cub
+low: 28
+size: 224
+batch: 16
+accum: 1
+lr: 0.03
+weight_decay: 0.0001
+epochs: 50
+warmup: 5

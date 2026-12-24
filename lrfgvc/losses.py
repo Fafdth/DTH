@@ -56,6 +56,12 @@ def objective(model, x, y, second, cfg):
     logits = out["logits"].float()
     loss = F.cross_entropy(logits, labels)
     stats = {"ce": loss.detach(), "top1": (logits[: len(y)].argmax(1) == y).float().mean() * 100}
+    if cfg.arch == "transfg":
+        from .transfg.modeling import con_loss
+
+        contrast = con_loss(out["features"], labels)
+        loss = loss + contrast
+        stats["contrast"] = contrast.detach()
     if cfg.aux:
         local = out["local"].float()
         aux = F.cross_entropy(local.flatten(0, 1), labels.repeat_interleave(local.size(1)))

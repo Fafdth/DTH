@@ -38,6 +38,9 @@ class Config:
     seed: int = 1
     amp: bool = True
     tiny: bool = False
+    # Defaults keep checkpoints created before the TransFG integration loadable.
+    arch: str = "dth"
+    patch_stride: int = 16
 
     def validate(self):
         # Catch quoted numerals, typos and YAML truthy strings before launching a run.
@@ -75,7 +78,16 @@ class Config:
             )
         ):
             raise ValueError("Part objectives need at least two parts")
-        if not 1 <= self.topk <= (self.size // 16) ** 2 or not 1 <= self.middle < (
+        if self.arch not in ("dth", "transfg"):
+            raise ValueError("Unknown architecture")
+        if self.arch == "transfg":
+            if self.parts or self.second or self.alignment != "off":
+                raise ValueError("Use a single view without DTH query tokens for TransFG")
+            if not 1 <= self.patch_stride <= 16:
+                raise ValueError("TransFG patch_stride must be between 1 and the patch width (16)")
+        elif self.patch_stride != 16:
+            raise ValueError("Only TransFG supports overlapping patches")
+        elif not 1 <= self.topk <= (self.size // 16) ** 2 or not 1 <= self.middle < (
             3 if self.tiny else 12
         ):
             raise ValueError("Invalid topk/middle")
@@ -100,6 +112,10 @@ class Config:
         return self
 
     def build(self, classes):
+        if self.arch == "transfg":
+            from .transfg import build
+
+            return build(classes, self.size, self.patch_stride, self.tiny)
         kw = dict(dim=48, depth=3, heads=3) if self.tiny else {}
         return VisionTransformer(
             classes, size=self.size, parts=self.parts, refine=self.refine, middle=self.middle, **kw

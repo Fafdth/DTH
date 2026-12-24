@@ -6,11 +6,11 @@ action=${1:-smoke}
 model=${2:-vit}
 case "$action" in
     smoke|train|resume|eval) ;;
-    *) echo "Usage: bash scripts/cub.sh [smoke|train|resume|eval] [vit|local|paired]" >&2; exit 2 ;;
+    *) echo "Usage: bash scripts/cub.sh [smoke|train|resume|eval] [vit|transfg|local|paired]" >&2; exit 2 ;;
 esac
 case "$model" in
-    vit|local|paired) ;;
-    *) echo "Choose vit, local or paired." >&2; exit 2 ;;
+    vit|transfg|local|paired) ;;
+    *) echo "Choose vit, transfg, local or paired." >&2; exit 2 ;;
 esac
 if (( $# > 2 )); then
     echo "For other options, use python -m lrfgvc directly." >&2
@@ -18,11 +18,20 @@ if (( $# > 2 )); then
 fi
 
 root=${DATA_ROOT:-assets/CUB_200_2011}
+if [[ -z "${DATA_ROOT:-}" && -d dataset/CUB_200_2011 ]]; then
+    root=dataset/CUB_200_2011
+fi
 weights=${WEIGHTS:-assets/ViT-B_16.npz}
 device=${DEVICE:-cuda}
 run=${OUT:-runs/cub-28-$model}
 config="configs/$model.yaml"
 common=(--root "$root" --workers "${WORKERS:-4}" --device "$device")
+
+echo "Model=$model  Data=$root  Output=$run  Device=$device"
+if [[ "$action" == train || "$action" == smoke ]] && [[ ! -r "$weights" ]]; then
+    echo "Cannot read $weights. Set WEIGHTS to your ViT-B_16.npz path." >&2
+    exit 1
+fi
 
 if [[ "$device" == cuda* ]]; then
     python - "$device" <<'PY'

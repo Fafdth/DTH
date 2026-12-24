@@ -99,8 +99,16 @@ def schedule(step, total, warmup):
 
 def optimizer(model, cfg):
     base, heads = [], []
+    new_params = (
+        "head.",
+        "queries",
+        "gate.",
+        "local_head.",
+        "part_head.",
+        "transformer.encoder.part_layer.",
+    )
     for name, param in model.named_parameters():
-        group = heads if name.startswith(("head.", "queries", "gate.", "local_head.")) else base
+        group = heads if name.startswith(new_params) else base
         group.append(param)
     params = [{"params": base, "scale": cfg.backbone_scale}, {"params": heads, "scale": 1.0}]
     return torch.optim.SGD(
@@ -251,7 +259,11 @@ def execute(args):
     elif cfg.tiny:
         source = "random-tiny"
     else:
-        load_google(model, args.weights)
+        if cfg.arch == "transfg":
+            with np.load(args.weights, allow_pickle=False) as weights:
+                model.load_from(weights)
+        else:
+            load_google(model, args.weights)
         with Path(args.weights).open("rb") as stream:
             source = "google-npz:" + hashlib.file_digest(stream, "sha256").hexdigest()
     model.to(device)
@@ -286,6 +298,9 @@ def execute(args):
     tr = dataset(args, cfg, train, True)
     va = dataset(args, cfg, val)
     for epoch in range(start, cfg.epochs):
+        if cfg.arch == "transfg":
+            # Upstream TransFG uses dropout. Make its RNG restartable by epoch.
+            torch.manual_seed(cfg.seed + epoch)
         if smoke:
             old = model.head.weight.detach().clone()
         metrics = train_epoch(

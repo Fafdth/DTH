@@ -214,10 +214,16 @@ class DataAndTraining(unittest.TestCase):
         self.assertEqual(list(read_cars(self.r))[-1], ("cars_test/s.jpg", "2", "test"))
 
     def test_training_resume_and_evaluation(self):
+        self._check_resume("configs/paired.yaml", "second=24")
+
+    def test_transfg_dropout_resume_and_evaluation(self):
+        self._check_resume("configs/transfg.yaml", "second=0")
+
+    def _check_resume(self, config_path, second):
         directory = self.r / "run"
         a = SimpleNamespace(
             command="train",
-            config="configs/paired.yaml",
+            config=config_path,
             root=self.r,
             manifest=None,
             out=directory,
@@ -230,7 +236,7 @@ class DataAndTraining(unittest.TestCase):
                 "size=32",
                 "short=40",
                 "low=16",
-                "second=24",
+                second,
                 "middle=1",
                 "batch=2",
                 "epochs=2",
@@ -294,6 +300,11 @@ class Comparisons(unittest.TestCase):
         self.assertNotIn("88.68", report)
         with self.assertRaises(ValueError):
             compare([r, r])
+        legacy = {k: v for k, v in r["config"].items() if k not in ("arch", "patch_stride")}
+        older_run = {**r, "config": {**legacy, "seed": 2}}
+        self.assertIn("种子 [1, 2]", compare([r, older_run]))
+        with self.assertRaises(ValueError):
+            compare([older_run, {**r, "config": {**r["config"], "arch": "transfg"}}])
         with self.assertRaises(ValueError):
             compare([{**r, "split": "val"}])
         with REFERENCES.open() as f:
