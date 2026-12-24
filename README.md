@@ -2,6 +2,7 @@
 
 主基线采用 TransFG 作者发布的 ViT-B/16 模型代码。默认在 CUB-200-2011 上把图像裁剪后降到 28×28，再放大到 224×224 进行训练和推理。同一套数据加载和验证流程也支持普通 ViT、DTH 单视图部件模型和双视图模型。
 
+- [TransFG 完整官方源码与作者使用说明](TransFG/README.md)　原版训练入口在 `TransFG/train.py`，模型在 `TransFG/models/modeling.py`。后续可以从导入提交 `df0723b` 开始修改。
 - [TransFG 的源码来源、配置和验证结果](docs/transfg.md)
 - [方法、假设与消融](docs/method.md)
 - [数据集与评测协议](docs/protocol.md)

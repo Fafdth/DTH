@@ -2,6 +2,24 @@
 
 本项目使用 He 等人在 AAAI 2022 发表的 TransFG 模型。模型代码取自 `TACJu/TransFG` 的提交 `9336fba46a4ac8ed2e33072c5f74ab459b114e4a`，包括 ViT-B/16、部件选择、对比损失和预训练权重加载。作者的 MIT 许可证随源码保存。[论文](https://arxiv.org/abs/2103.07976) · [固定版本的官方源码](https://github.com/TACJu/TransFG/tree/9336fba46a4ac8ed2e33072c5f74ab459b114e4a) · [本项目中的模型](../lrfgvc/transfg/modeling.py) · [许可证](../lrfgvc/transfg/LICENSE)
 
+## 从官方源码开始修改
+
+`TransFG/` 收录该提交的全部 13 个文件。DTH 的导入提交是 `df0723b`，当时的目录树 ID 为 `cb36e82d2e0755f223fc070016a3259ca83626a1`，与官方一致。目录中的使用说明、依赖清单、结构图和 MIT 许可证均来自作者。[官方说明](../TransFG/README.md) · [原始许可证](../TransFG/LICENSE)
+
+| 训练入口 | 实际加载的模型 | CUB 数据处理 |
+|---|---|---|
+| 在 `TransFG/` 中运行 `train.py` | `TransFG/models/modeling.py` | `TransFG/utils/data_utils.py` 中的官方 448×448 裁剪 |
+| 在 DTH 根目录运行 `bash scripts/cub.sh train transfg` | `lrfgvc/transfg/modeling.py` | `lrfgvc/data.py` 中的 28×28 降采样与 224×224 上采样 |
+
+若从原版研究部件选择，可从 `TransFG/models/modeling.py` 的 `Part_Attention.forward` 开始阅读，接着看 `Encoder.forward` 如何把选中的图块送入末层。运行原版训练入口时，作者使用 PyTorch 1.5.1、torchvision 0.6.1，`train.py` 同时导入 NVIDIA Apex。现有低分辨率训练入口使用 DTH 根目录的依赖。
+
+在 DTH 根目录执行下面命令，可以检查当前提交的源码目录树，并查看导入后对原版已跟踪文件的修改。
+
+```bash
+git rev-parse HEAD:TransFG
+git diff df0723b -- TransFG/
+```
+
 ## 模型和权重
 
 - 配置采用官方 CUB 训练示例中的重叠图块。图块宽 16、步长 12，224×224 输入对应 18×18 个图块。前 11 层的注意力矩阵按原顺序相乘，每个头选出一个图块。最后一层处理分类标记和 12 个选中的图块。多个头可以选中相同位置。
