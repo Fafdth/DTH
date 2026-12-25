@@ -41,6 +41,7 @@ class Config:
     # Defaults keep checkpoints created before the TransFG integration loadable.
     arch: str = "dth"
     patch_stride: int = 16
+    part_pool: str = "peak"
 
     def validate(self):
         # Catch quoted numerals, typos and YAML truthy strings before launching a run.
@@ -80,6 +81,10 @@ class Config:
             raise ValueError("Part objectives need at least two parts")
         if self.arch not in ("dth", "transfg"):
             raise ValueError("Unknown architecture")
+        if self.part_pool not in ("peak", "fixed", "adaptive"):
+            raise ValueError("Unknown TransFG part_pool")
+        if self.part_pool != "peak" and self.arch != "transfg":
+            raise ValueError("Neighborhood pooling requires TransFG")
         if self.arch == "transfg":
             if self.parts or self.second or self.alignment != "off":
                 raise ValueError("Use a single view without DTH query tokens for TransFG")
@@ -115,7 +120,7 @@ class Config:
         if self.arch == "transfg":
             from .transfg import build
 
-            return build(classes, self.size, self.patch_stride, self.tiny)
+            return build(classes, self.size, self.patch_stride, self.tiny, self.part_pool)
         kw = dict(dim=48, depth=3, heads=3) if self.tiny else {}
         return VisionTransformer(
             classes, size=self.size, parts=self.parts, refine=self.refine, middle=self.middle, **kw

@@ -58,6 +58,53 @@ class TransFG(unittest.TestCase):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         self.assertFalse(actual[0].requires_grad)
 
+    def test_pool_confidence_and_boundary_average(self):
+        logits = torch.zeros(1, 2, 3, 3)
+        logits[0, :, 0] = torch.tensor([[0.125, 0.375, 0.5], [0.5, 0.25, 0.25]])
+        scores, indices, gap = Part_Attention()([logits], return_margin=True)
+        torch.testing.assert_close(scores, torch.tensor([[0.5, 0.25]]))
+        torch.testing.assert_close(indices, torch.tensor([[1, 0]]))
+        torch.testing.assert_close(gap, torch.tensor([[0.25, 0.0]]))
+        margins = torch.tensor([[0.1, 0.4, 0.4, 0.9], [0.3, 0.3, 0.3, 0.3]])
+        expected = torch.tensor([[1.0, 0.5, 0.5, 0.0], [0.5, 0.5, 0.5, 0.5]])
+        torch.testing.assert_close(source.neighbor_weights(margins), expected)
+        torch.testing.assert_close(source.neighbor_weights(margins[:, :1]), expected[:, 1:2])
+        # CLS=99 must be excluded. The corner has four valid neighbors including itself.
+        tokens = torch.tensor([99.0, *range(9)]).reshape(1, 10, 1)
+        parts = source.neighbor_tokens(tokens, torch.tensor([[0, 4, 8]]))
+        torch.testing.assert_close(parts.flatten(), torch.tensor([2.0, 4.0, 6.0]))
+
+    def test_pool_modes_share_state_and_mix_selected_features(self):
+        x = torch.randn(2, 3, 48, 48)
+        kwargs = ["tiny=true", "size=48", "short=52"]
+        base = config("configs/transfg.yaml", kwargs).build(5).eval()
+        for mode in ("fixed", "adaptive"):
+            with self.subTest(mode=mode):
+                model = (
+                    config("configs/transfg.yaml", [*kwargs, f"part_pool={mode}"]).build(5).eval()
+                )
+                model.load_state_dict(base.state_dict(), strict=True)
+                enc = model.transformer.encoder
+                selected, features, inputs = [], [], []
+                with (
+                    enc.part_select.register_forward_hook(lambda m, a, v: selected.append(v)),
+                    enc.layer[-1].register_forward_hook(lambda m, a, v: features.append(v[0])),
+                    enc.part_layer.register_forward_pre_hook(lambda m, a: inputs.append(a[0])),
+                ):
+                    logits = model(x)
+                indices = selected[0][1]
+                center = features[0][torch.arange(2)[:, None], indices + 1]
+                local = source.neighbor_tokens(features[0], indices)
+                w = (
+                    0.5
+                    if mode == "fixed"
+                    else source.neighbor_weights(selected[0][2]).unsqueeze(-1)
+                )
+                torch.testing.assert_close(inputs[0][:, 1:], (1 - w) * center + w * local)
+                torch.testing.assert_close(inputs[0][:, 0], features[0][:, 0])
+                logits.sum().backward()
+                self.assertGreater(enc.layer[0].attn.query.weight.grad.abs().sum().item(), 0)
+
     def test_contrastive_loss_with_positive_and_negative_pairs(self):
         # First pair has equal labels and orthogonal features (cost 1).
         # Last two have different labels and identical direction (cost 0.6).

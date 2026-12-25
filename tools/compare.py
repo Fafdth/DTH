@@ -18,7 +18,7 @@ def compare(reports):
     signature = None
     for r in reports:
         # Reports created before TransFG used the DTH model and a fixed stride of 16.
-        c = {"arch": "dth", "patch_stride": 16, **r["config"]}
+        c = {"arch": "dth", "patch_stride": 16, "part_pool": "peak", **r["config"]}
         dataset = c["dataset"]
         if (
             r["split"] != "test"
@@ -62,7 +62,7 @@ def compare(reports):
     lines = [
         f"# {dataset} · {c['low']} → {c['size']}",
         "",
-        f"模型 {c['arch']}　图块步长 {c['patch_stride']}",
+        f"模型 {c['arch']}　图块步长 {c['patch_stride']}　部件聚合 {c['part_pool']}",
         f"本地 Top-1 均值 {avg:.2f}%　样本标准差 "
         + (f"{stdev(values):.2f}" if len(values) > 1 else "未估计（单次）"),
         f"种子 {sorted(seeds)}　预训练 {r['source']}　训练第二视图 {c['second']}，偏移 {c['shift']}",

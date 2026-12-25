@@ -235,19 +235,51 @@ class Part_Attention(nn.Module):
         super(Part_Attention, self).__init__()
         self.fp32_rollout = fp32_rollout
 
-    def forward(self, weights):
+    def forward(self, weights, return_margin=False):
         if self.fp32_rollout:
             # The low-resolution trainer only uses indices. Cast one layer at a time.
             with torch.no_grad(), torch.autocast(device_type=weights[0].device.type, enabled=False):
-                return self._select(w.float() for w in weights)
-        return self._select(iter(weights))
+                return self._select((w.float() for w in weights), return_margin)
+        return self._select(iter(weights), return_margin)
 
     @staticmethod
-    def _select(weights):
+    def _select(weights, return_margin=False):
         last_map = next(weights)
         for layer_map in weights:
             last_map = torch.matmul(layer_map, last_map)
-        return last_map[:, :, 0, 1:].max(2)
+        patch_scores = last_map[:, :, 0, 1:]
+        peaks = patch_scores.max(2)
+        if not return_margin:
+            return peaks
+        if patch_scores.size(2) == 1:
+            margin = torch.zeros_like(peaks.values)
+        else:
+            second = patch_scores.topk(2, dim=2).values[:, :, 1]
+            margin = (peaks.values - second) / peaks.values.clamp_min(torch.finfo(patch_scores.dtype).tiny)
+        return peaks.values, peaks.indices, margin
+
+
+def neighbor_weights(margin):
+    """Give uncertain heads more neighborhood weight. Ties share their average rank."""
+    heads = margin.size(1)
+    if heads == 1:
+        return torch.full_like(margin, 0.5)
+    current, others = margin.unsqueeze(2), margin.unsqueeze(1)
+    stronger = (others > current).sum(2)
+    tied_others = (others == current).sum(2) - 1
+    return (stronger + 0.5 * tied_others) / (heads - 1)
+
+
+def neighbor_tokens(hidden_states, indices):
+    """Average valid 3x3 patch tokens around each peak, excluding the CLS token."""
+    patches = hidden_states[:, 1:].transpose(1, 2)
+    side = math.isqrt(patches.size(2))
+    grid = patches.reshape(patches.size(0), patches.size(1), side, side)
+    pooled = F.avg_pool2d(grid, 3, stride=1, padding=1, count_include_pad=False)
+    tokens = pooled.flatten(2).transpose(1, 2)
+    batch = torch.arange(indices.size(0), device=indices.device)[:, None]
+    return tokens[batch, indices]
+
 
 class Encoder(nn.Module):
     def __init__(self, config):
@@ -256,6 +288,7 @@ class Encoder(nn.Module):
         for _ in range(config.transformer["num_layers"] - 1):
             layer = Block(config)
             self.layer.append(copy.deepcopy(layer))
+        self.part_pool = getattr(config, "part_pool", "peak")
         self.part_select = Part_Attention(getattr(config, "fp32_rollout", False))
         self.part_layer = Block(config)
         self.part_norm = LayerNorm(config.hidden_size, eps=1e-6)
@@ -265,13 +298,18 @@ class Encoder(nn.Module):
         for layer in self.layer:
             hidden_states, weights = layer(hidden_states)
             attn_weights.append(weights)            
-        part_num, part_inx = self.part_select(attn_weights)
-        part_inx = part_inx + 1
-        parts = []
-        B, num = part_inx.shape
-        for i in range(B):
-            parts.append(hidden_states[i, part_inx[i,:]])
-        parts = torch.stack(parts).squeeze(1)
+        if self.part_pool == "adaptive":
+            _, indices, margin = self.part_select(attn_weights, return_margin=True)
+        else:
+            _, indices = self.part_select(attn_weights)
+        part_inx = indices + 1
+        parts = torch.stack([hidden_states[i, idx] for i, idx in enumerate(part_inx)])
+        if self.part_pool != "peak":
+            neighborhood = neighbor_tokens(hidden_states, indices)
+            weight = 0.5
+            if self.part_pool == "adaptive":
+                weight = neighbor_weights(margin).to(parts.dtype).unsqueeze(-1)
+            parts = torch.lerp(parts, neighborhood.to(parts.dtype), weight)
         concat = torch.cat((hidden_states[:,0].unsqueeze(1), parts), dim=1)
         part_states, part_weights = self.part_layer(concat)
         part_encoded = self.part_norm(part_states)   

@@ -9,6 +9,8 @@ import numpy as np
 
 def verify(reference, current):
     before, after = [json.loads((d / "evaluation.json").read_text()) for d in (reference, current)]
+    for report in (before, after):
+        report["config"].setdefault("part_pool", "peak")
     for key in ("config", "data", "source", "epoch", "split", "params"):
         if before[key] != after[key]:
             raise ValueError(f"Evaluation metadata differs: {key}")

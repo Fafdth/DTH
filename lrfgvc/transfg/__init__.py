@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from .modeling import VisionTransformer
 
 
-def build(classes, size, stride, tiny=False):
+def build(classes, size, stride, tiny=False, part_pool="peak"):
     # The small model is for tests only. Use the upstream B/16 defaults otherwise.
     dim, depth, heads = (48, 3, 3) if tiny else (768, 12, 12)
     cfg = SimpleNamespace(
@@ -14,6 +14,7 @@ def build(classes, size, stride, tiny=False):
         slide_step=stride,
         classifier="token",
         fp32_rollout=True,
+        part_pool=part_pool,
         hidden_size=dim,
         transformer={
             "mlp_dim": dim * 4,
