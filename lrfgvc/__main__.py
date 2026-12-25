@@ -23,6 +23,7 @@ def main():
             p.add_argument("--out", required=True)
         if name == "eval":
             p.add_argument("--checkpoint", required=True)
+            p.add_argument("--save-parts", action="store_true", help="Save TransFG patch indices")
             p.add_argument("--split", choices=["val", "test"], default="val")
         else:
             p.add_argument("--config", default="configs/vit.yaml")

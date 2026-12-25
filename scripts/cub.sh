@@ -5,8 +5,8 @@ set -euo pipefail
 action=${1:-smoke}
 model=${2:-vit}
 case "$action" in
-    smoke|train|resume|eval) ;;
-    *) echo "Usage: bash scripts/cub.sh [smoke|train|resume|eval] [vit|transfg|local|paired]" >&2; exit 2 ;;
+    smoke|train|resume|eval|verify) ;;
+    *) echo "Usage: bash scripts/cub.sh [smoke|train|resume|eval|verify] [vit|transfg|local|paired]" >&2; exit 2 ;;
 esac
 case "$model" in
     vit|transfg|local|paired) ;;
@@ -63,5 +63,22 @@ case "$action" in
     eval)
         python -u -m lrfgvc eval "${common[@]}" --split val \
             --checkpoint "$run/train/best.pt" --out "$run/val"
+        ;;
+    verify)
+        for file in "$run/train/best.pt" "$run/val/evaluation.json" "$run/val/predictions.npz"; do
+            if [[ ! -r "$file" ]]; then
+                echo "Missing baseline file: $file" >&2
+                exit 1
+            fi
+        done
+        out=$(mktemp -d "$run/val-source-XXXXXX")
+        echo "Writing verification to $out"
+        extra=()
+        if [[ "$model" == transfg ]]; then
+            extra+=(--save-parts)
+        fi
+        python -u -m lrfgvc eval "${common[@]}" --split val \
+            --checkpoint "$run/train/best.pt" --out "$out" "${extra[@]}"
+        python -m tools.verify_predictions "$run/val" "$out"
         ;;
 esac

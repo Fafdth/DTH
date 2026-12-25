@@ -1,6 +1,6 @@
 # TransFG 低分辨率基线
 
-本项目使用 He 等人在 AAAI 2022 发表的 TransFG 模型。模型代码取自 `TACJu/TransFG` 的提交 `9336fba46a4ac8ed2e33072c5f74ab459b114e4a`，包括 ViT-B/16、部件选择、对比损失和预训练权重加载。作者的 MIT 许可证随源码保存。[论文](https://arxiv.org/abs/2103.07976) · [固定版本的官方源码](https://github.com/TACJu/TransFG/tree/9336fba46a4ac8ed2e33072c5f74ab459b114e4a) · [本项目中的模型](../lrfgvc/transfg/modeling.py) · [许可证](../lrfgvc/transfg/LICENSE)
+本项目使用 He 等人在 AAAI 2022 发表的 TransFG 模型。模型代码取自 `TACJu/TransFG` 的提交 `9336fba46a4ac8ed2e33072c5f74ab459b114e4a`，包括 ViT-B/16、部件选择、对比损失和预训练权重加载。作者的 MIT 许可证随源码保存。[论文](https://arxiv.org/abs/2103.07976) · [固定版本的官方源码](https://github.com/TACJu/TransFG/tree/9336fba46a4ac8ed2e33072c5f74ab459b114e4a) · [本项目中的模型](../TransFG/models/modeling.py) · [许可证](../TransFG/LICENSE)
 
 ## 从官方源码开始修改
 
@@ -9,7 +9,15 @@
 | 训练入口 | 实际加载的模型 | CUB 数据处理 |
 |---|---|---|
 | 在 `TransFG/` 中运行 `train.py` | `TransFG/models/modeling.py` | `TransFG/utils/data_utils.py` 中的官方 448×448 裁剪 |
-| 在 DTH 根目录运行 `bash scripts/cub.sh train transfg` | `lrfgvc/transfg/modeling.py` | `lrfgvc/data.py` 中的 28×28 降采样与 224×224 上采样 |
+| 在 DTH 根目录运行 `bash scripts/cub.sh train transfg` | `TransFG/models/modeling.py` | `lrfgvc/data.py` 中的 28×28 降采样与 224×224 上采样 |
+
+DTH 的 `lrfgvc/transfg/modeling.py` 负责衔接模型输出和混合精度训练。编码器、部件选择、分类头、权重加载和对比损失共用 `TransFG/models/modeling.py` 中的实现。切换前已完成验证的运行，可在项目根目录执行以下命令。它读取旧的最佳检查点，将新预测与先前保存的验证结果逐图核对。
+
+```bash
+bash scripts/cub.sh verify transfg
+```
+
+核验通过后，终端会分别列出正确和错误样本中每张图平均选中的不同图块数。每个头选择一个位置，两个头选中相同索引只计一次。新结果目录下的 `part_indices.npy` 按 `predictions.npz` 的图像顺序保存各头所选的图块索引，从零开始。两组均值可以用来提出假设。要判断重复选择对准确率的影响，需要在相同设置下做部件选择消融。
 
 若从原版研究部件选择，可从 `TransFG/models/modeling.py` 的 `Part_Attention.forward` 开始阅读，接着看 `Encoder.forward` 如何把选中的图块送入末层。运行原版训练入口时，作者使用 PyTorch 1.5.1、torchvision 0.6.1，`train.py` 同时导入 NVIDIA Apex。现有低分辨率训练入口使用 DTH 根目录的依赖。
 

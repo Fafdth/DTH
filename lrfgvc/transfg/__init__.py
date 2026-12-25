@@ -12,6 +12,8 @@ def build(classes, size, stride, tiny=False):
         patches={"size": (16, 16)},
         split="overlap" if stride < 16 else "non-overlap",
         slide_step=stride,
+        classifier="token",
+        fp32_rollout=True,
         hidden_size=dim,
         transformer={
             "mlp_dim": dim * 4,

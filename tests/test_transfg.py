@@ -8,6 +8,7 @@ from lrfgvc.config import Config, config
 from lrfgvc.engine import optimizer
 from lrfgvc.losses import objective
 from lrfgvc.transfg.modeling import Part_Attention, con_loss
+from TransFG.models import modeling as source
 
 
 class TransFG(unittest.TestCase):
@@ -43,6 +44,19 @@ class TransFG(unittest.TestCase):
             torch.testing.assert_close(logits, details["logits"])
             self.assertIs(model.head, model.part_head)
             self.assertNotIn("head.weight", model.state_dict())
+
+    def test_dth_uses_source_selector_and_fp32_rollout_under_amp(self):
+        model = config("configs/transfg.yaml", ["tiny=true"]).build(5)
+        self.assertIsInstance(model, source.VisionTransformer)
+        selector = model.transformer.encoder.part_select
+        self.assertIs(type(selector), source.Part_Attention)
+        maps = [torch.randn(2, 3, 5, 5).bfloat16().requires_grad_() for _ in range(2)]
+        with torch.no_grad():
+            expected = (maps[1].float() @ maps[0].float())[:, :, 0, 1:].max(2)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            actual = selector(maps)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        self.assertFalse(actual[0].requires_grad)
 
     def test_contrastive_loss_with_positive_and_negative_pairs(self):
         # First pair has equal labels and orthogonal features (cost 1).

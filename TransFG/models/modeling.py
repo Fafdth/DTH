@@ -18,8 +18,6 @@ from torch.nn import CrossEntropyLoss, Dropout, Softmax, Linear, Conv2d, LayerNo
 from torch.nn.modules.utils import _pair
 from scipy import ndimage
 
-import models.configs as configs
-
 logger = logging.getLogger(__name__)
 
 ATTENTION_Q = "MultiHeadDotProductAttention_1/query"
@@ -233,18 +231,23 @@ class Block(nn.Module):
             self.ffn_norm.bias.copy_(np2th(weights[pjoin(ROOT, MLP_NORM, "bias")]))
 
 class Part_Attention(nn.Module):
-    def __init__(self):
+    def __init__(self, fp32_rollout=False):
         super(Part_Attention, self).__init__()
+        self.fp32_rollout = fp32_rollout
 
-    def forward(self, x):
-        length = len(x)
-        last_map = x[0]
-        for i in range(1, length):
-            last_map = torch.matmul(x[i], last_map)
-        last_map = last_map[:,:,0,1:]
+    def forward(self, weights):
+        if self.fp32_rollout:
+            # The low-resolution trainer only uses indices. Cast one layer at a time.
+            with torch.no_grad(), torch.autocast(device_type=weights[0].device.type, enabled=False):
+                return self._select(w.float() for w in weights)
+        return self._select(iter(weights))
 
-        _, max_inx = last_map.max(2)
-        return _, max_inx
+    @staticmethod
+    def _select(weights):
+        last_map = next(weights)
+        for layer_map in weights:
+            last_map = torch.matmul(layer_map, last_map)
+        return last_map[:, :, 0, 1:].max(2)
 
 class Encoder(nn.Module):
     def __init__(self, config):
@@ -253,7 +256,7 @@ class Encoder(nn.Module):
         for _ in range(config.transformer["num_layers"] - 1):
             layer = Block(config)
             self.layer.append(copy.deepcopy(layer))
-        self.part_select = Part_Attention()
+        self.part_select = Part_Attention(getattr(config, "fp32_rollout", False))
         self.part_layer = Block(config)
         self.part_norm = LayerNorm(config.hidden_size, eps=1e-6)
 
@@ -296,7 +299,7 @@ class VisionTransformer(nn.Module):
         self.transformer = Transformer(config, img_size)
         self.part_head = Linear(config.hidden_size, num_classes)
 
-    def forward(self, x, labels=None):
+    def forward(self, x, labels=None, *, return_features=False):
         part_tokens = self.transformer(x)
         part_logits = self.part_head(part_tokens[:, 0])
 
@@ -309,8 +312,9 @@ class VisionTransformer(nn.Module):
             contrast_loss = con_loss(part_tokens[:, 0], labels.view(-1))
             loss = part_loss + contrast_loss
             return loss, part_logits
-        else:
-            return part_logits
+        if return_features:
+            return part_logits, part_tokens[:, 0]
+        return part_logits
 
     def load_from(self, weights):
         with torch.no_grad():
@@ -374,11 +378,9 @@ def con_loss(features, labels):
     loss /= (B * B)
     return loss
 
-CONFIGS = {
-    'ViT-B_16': configs.get_b16_config(),
-    'ViT-B_32': configs.get_b32_config(),
-    'ViT-L_16': configs.get_l16_config(),
-    'ViT-L_32': configs.get_l32_config(),
-    'ViT-H_14': configs.get_h14_config(),
-    'testing': configs.get_testing(),
-}
+def __getattr__(name):
+    # The original train.py imports CONFIGS here. Only that entry point needs ml_collections.
+    if name == "CONFIGS":
+        from .configs import CONFIGS
+        return CONFIGS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

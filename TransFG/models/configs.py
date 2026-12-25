@@ -73,3 +73,12 @@ def get_h14_config():
     config.classifier = 'token'
     config.representation_size = None
     return config
+
+CONFIGS = {
+    'ViT-B_16': get_b16_config(),
+    'ViT-B_32': get_b32_config(),
+    'ViT-L_16': get_l16_config(),
+    'ViT-L_32': get_l32_config(),
+    'ViT-H_14': get_h14_config(),
+    'testing': get_testing(),
+}

@@ -7,6 +7,7 @@ import random
 import sys
 import time
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 
@@ -277,7 +278,18 @@ def execute(args):
         meta["training_env"] = checkpoint["env"]
         official = args.split == "test"
         ds = dataset(args, cfg, test if official else val, official_test=official)
-        result = measure(model, make_loader(args, cfg, ds), device, classes, directory)
+        selections = []
+        capture = nullcontext()
+        if getattr(args, "save_parts", False):
+            if cfg.arch != "transfg":
+                raise ValueError("--save-parts requires a TransFG checkpoint")
+            capture = model.transformer.encoder.part_select.register_forward_hook(
+                lambda module, inputs, output: selections.append(output[1].detach().cpu())
+            )
+        with capture:
+            result = measure(model, make_loader(args, cfg, ds), device, classes, directory)
+        if selections:
+            np.save(directory / "part_indices.npy", torch.cat(selections).numpy(), allow_pickle=False)
         report = {**meta, "epoch": checkpoint["epoch"], "split": args.split, "metrics": result}
         write_json(directory / "evaluation.json", report)
         print(result)

@@ -2,7 +2,7 @@
 
 主基线采用 TransFG 作者发布的 ViT-B/16 模型代码。默认在 CUB-200-2011 上把图像裁剪后降到 28×28，再放大到 224×224 进行训练和推理。同一套数据加载和验证流程也支持普通 ViT、DTH 单视图部件模型和双视图模型。
 
-- [TransFG 完整官方源码与作者使用说明](TransFG/README.md)　原版训练入口在 `TransFG/train.py`，模型在 `TransFG/models/modeling.py`。后续可以从导入提交 `df0723b` 开始修改。
+- [TransFG 完整官方源码与作者使用说明](TransFG/README.md)　原版训练入口在 `TransFG/train.py`，模型在 `TransFG/models/modeling.py`。DTH 的低分辨率入口也直接调用这个模型文件，导入提交 `df0723b` 保存了官方原版。
 - [TransFG 的源码来源、配置和验证结果](docs/transfg.md)
 - [方法、假设与消融](docs/method.md)
 - [数据集与评测协议](docs/protocol.md)
@@ -46,6 +46,8 @@ bash scripts/cub.sh eval transfg
 ```
 
 默认训练 50 轮，检查点写入 `runs/cub-28-transfg/train/`，验证结果写入 `runs/cub-28-transfg/val/evaluation.json`。中断后，运行 `bash scripts/cub.sh resume transfg` 从上一完整轮的 `last.pt` 恢复。评估使用 `best.pt` 和内部验证集。重新训练时，用新的 `OUT` 指定输出目录。
+
+已有旧版 TransFG 的 `train/best.pt` 和 `val/predictions.npz` 时，运行 `bash scripts/cub.sh verify transfg`。脚本使用同一个检查点，在新的 `val-source-*` 目录写入评估结果，并按图像路径、标签和前五名排序核对先前的验证输出。
 
 `bash scripts/cub.sh train vit` 在相同划分上训练普通 ViT，可作为对照。另有 `local` 和 `paired` 两种 DTH 模型。脚本使用单进程单卡，默认 4 个数据加载进程，可用 `WORKERS` 调整。CPU 检查可运行 `DEVICE=cpu WORKERS=0 bash scripts/cub.sh smoke transfg`。
 
