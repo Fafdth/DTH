@@ -235,20 +235,22 @@ class Part_Attention(nn.Module):
         super(Part_Attention, self).__init__()
         self.fp32_rollout = fp32_rollout
 
-    def forward(self, weights, return_margin=False):
+    def forward(self, weights, return_margin=False, return_scores=False):
         if self.fp32_rollout:
-            # The low-resolution trainer only uses indices. Cast one layer at a time.
+            # Keep selection and its neighborhood weights detached. Cast one layer at a time.
             with torch.no_grad(), torch.autocast(device_type=weights[0].device.type, enabled=False):
-                return self._select((w.float() for w in weights), return_margin)
-        return self._select(iter(weights), return_margin)
+                return self._select((w.float() for w in weights), return_margin, return_scores)
+        return self._select(iter(weights), return_margin, return_scores)
 
     @staticmethod
-    def _select(weights, return_margin=False):
+    def _select(weights, return_margin=False, return_scores=False):
         last_map = next(weights)
         for layer_map in weights:
             last_map = torch.matmul(layer_map, last_map)
         patch_scores = last_map[:, :, 0, 1:]
         peaks = patch_scores.max(2)
+        if return_scores:
+            return peaks.values, peaks.indices, patch_scores.contiguous()
         if not return_margin:
             return peaks
         if patch_scores.size(2) == 1:
@@ -281,6 +283,22 @@ def neighbor_tokens(hidden_states, indices):
     return tokens[batch, indices]
 
 
+def attention_neighbor_tokens(hidden_states, indices, scores):
+    """Normalize TransFG's rollout scores within each peak's valid 3x3 neighborhood."""
+    side = math.isqrt(scores.size(-1))
+    offsets = torch.arange(-1, 2, device=indices.device)
+    rows = indices[..., None, None] // side + offsets[:, None]
+    cols = indices[..., None, None] % side + offsets
+    valid = ((rows >= 0) & (rows < side) & (cols >= 0) & (cols < side)).flatten(-2)
+    neighbors = (rows * side + cols).flatten(-2).clamp(0, side * side - 1)
+    weights = scores.gather(2, neighbors).float().masked_fill(~valid, 0)
+    weights = torch.where(weights.sum(-1, keepdim=True) > 0, weights, valid.float())
+    weights = weights / weights.sum(-1, keepdim=True)
+    batch = torch.arange(indices.size(0), device=indices.device)[:, None, None]
+    tokens = hidden_states[:, 1:][batch, neighbors]
+    return (tokens.float() * weights.unsqueeze(-1)).sum(2).to(hidden_states.dtype)
+
+
 class Encoder(nn.Module):
     def __init__(self, config):
         super(Encoder, self).__init__()
@@ -300,11 +318,15 @@ class Encoder(nn.Module):
             attn_weights.append(weights)            
         if self.part_pool == "adaptive":
             _, indices, margin = self.part_select(attn_weights, return_margin=True)
+        elif self.part_pool == "attention":
+            _, indices, scores = self.part_select(attn_weights, return_scores=True)
         else:
             _, indices = self.part_select(attn_weights)
         part_inx = indices + 1
         parts = torch.stack([hidden_states[i, idx] for i, idx in enumerate(part_inx)])
-        if self.part_pool != "peak":
+        if self.part_pool == "attention":
+            parts = torch.lerp(parts, attention_neighbor_tokens(hidden_states, indices, scores), 0.5)
+        elif self.part_pool != "peak":
             neighborhood = neighbor_tokens(hidden_states, indices)
             weight = 0.5
             if self.part_pool == "adaptive":

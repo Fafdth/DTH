@@ -74,11 +74,19 @@ class TransFG(unittest.TestCase):
         parts = source.neighbor_tokens(tokens, torch.tensor([[0, 4, 8]]))
         torch.testing.assert_close(parts.flatten(), torch.tensor([2.0, 4.0, 6.0]))
 
+    def test_attention_pool_uses_only_valid_patches_and_handles_zero_mass(self):
+        tokens = torch.tensor([99.0, *range(9)]).reshape(1, 10, 1)
+        indices = torch.tensor([[0, 8]])
+        # At the corner 0, only indices 0, 1, 3, 4 are eligible.
+        scores = torch.tensor([[[2.0, 1, 10, 0, 1, 10, 10, 10, 10], [0] * 9]])
+        mixed = source.attention_neighbor_tokens(tokens, indices, scores)
+        torch.testing.assert_close(mixed.flatten(), torch.tensor([1.25, 6.0]))
+
     def test_pool_modes_share_state_and_mix_selected_features(self):
         x = torch.randn(2, 3, 48, 48)
         kwargs = ["tiny=true", "size=48", "short=52"]
         base = config("configs/transfg.yaml", kwargs).build(5).eval()
-        for mode in ("fixed", "adaptive"):
+        for mode in ("fixed", "adaptive", "attention"):
             with self.subTest(mode=mode):
                 model = (
                     config("configs/transfg.yaml", [*kwargs, f"part_pool={mode}"]).build(5).eval()
@@ -94,12 +102,13 @@ class TransFG(unittest.TestCase):
                     logits = model(x)
                 indices = selected[0][1]
                 center = features[0][torch.arange(2)[:, None], indices + 1]
-                local = source.neighbor_tokens(features[0], indices)
-                w = (
-                    0.5
-                    if mode == "fixed"
-                    else source.neighbor_weights(selected[0][2]).unsqueeze(-1)
-                )
+                if mode == "attention":
+                    local = source.attention_neighbor_tokens(features[0], indices, selected[0][2])
+                else:
+                    local = source.neighbor_tokens(features[0], indices)
+                w = 0.5
+                if mode == "adaptive":
+                    w = source.neighbor_weights(selected[0][2]).unsqueeze(-1)
                 torch.testing.assert_close(inputs[0][:, 1:], (1 - w) * center + w * local)
                 torch.testing.assert_close(inputs[0][:, 0], features[0][:, 0])
                 logits.sum().backward()

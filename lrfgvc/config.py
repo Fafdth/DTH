@@ -81,7 +81,7 @@ class Config:
             raise ValueError("Part objectives need at least two parts")
         if self.arch not in ("dth", "transfg"):
             raise ValueError("Unknown architecture")
-        if self.part_pool not in ("peak", "fixed", "adaptive"):
+        if self.part_pool not in ("peak", "fixed", "adaptive", "attention"):
             raise ValueError("Unknown TransFG part_pool")
         if self.part_pool != "peak" and self.arch != "transfg":
             raise ValueError("Neighborhood pooling requires TransFG")
