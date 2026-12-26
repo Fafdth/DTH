@@ -11,7 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import torch
 
-from lrfgvc.config import config
+from lrfgvc.config import Config, config
 from lrfgvc.engine import prepare
 
 PLAN = [
@@ -30,7 +30,7 @@ def read_json(path):
     return json.loads(path.read_text())
 
 
-def run_job(args, directory, root, overrides, expected):
+def run_job(args, directory, root, overrides, expected, *, teacher=None):
     train, val = directory / "train", directory / "val"
     report = val / "evaluation.json"
     directory.mkdir(parents=True, exist_ok=True)
@@ -63,6 +63,7 @@ def run_job(args, directory, root, overrides, expected):
                 raise subprocess.CalledProcessError(p.returncode, cmd)
 
     def check_identity(record):
+        record["config"] = vars(Config(**record["config"]))
         for key, value in expected.items():
             if record[key] != value:
                 raise ValueError(f"{directory}: mismatched {key}. Use a new --out directory.")
@@ -85,6 +86,8 @@ def run_job(args, directory, root, overrides, expected):
             options += ["--resume"]
         else:
             options += ["--config", CONFIG, "--weights", str(args.weights), "--set", *overrides]
+        if teacher is not None:
+            options += ["--teacher", str(teacher)]
         launch("train", options)
     with TemporaryDirectory(prefix=".eval-", dir=directory) as temporary:
         result = Path(temporary) / "val"

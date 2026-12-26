@@ -149,6 +149,36 @@ class TransFG(unittest.TestCase):
         self.assertIn(id(model.transformer.encoder.part_layer.attn.query.weight), fresh)
         self.assertNotIn(id(model.transformer.encoder.layer[0].attn.query.weight), fresh)
 
+    def test_distillation_keeps_the_student_single_view_and_the_teacher_frozen(self):
+        from lrfgvc.transfg.distill import distillation
+
+        cfg = config(
+            "configs/transfg.yaml",
+            ["tiny=true", "size=64", "short=72", "second=56", "distill=parts"],
+        )
+        student = cfg.build(3).eval()
+        teacher = cfg.build(3).requires_grad_(False).eval()
+        teacher.load_state_dict(student.state_dict())
+        high = torch.randn(3, 3, 64, 64)
+        with torch.no_grad():
+            same = teacher(high, regions=True)
+            labels = same["logits"].argmax(1)
+            _, aligned = distillation(same, same, labels, "parts")
+            self.assertAlmostEqual(aligned["kd_parts"].item(), 0.0, places=6)
+            _, shuffled = distillation(same, same, labels, "shuffled")
+            self.assertGreater(shuffled["kd_parts"].item(), 0.0)
+        seen = []
+        x = torch.randn_like(high)
+        with student.register_forward_pre_hook(lambda module, args: seen.append(args[0])):
+            loss, stats = objective(student, x, labels, high, cfg, teacher)
+        loss.backward()
+        self.assertIs(seen[0], x)
+        self.assertEqual(
+            set(stats), {"ce", "loss", "top1", "contrast", "kd", "kd_parts", "teacher_top1"}
+        )
+        self.assertTrue(all(p.grad is None for p in teacher.parameters()))
+        self.assertGreater(student.head.weight.grad.abs().sum().item(), 0)
+
     def test_transfg_rejects_incompatible_settings(self):
         for override in ("batch=0", "second=56", "parts=4", "patch_stride=18", "arch=unknown"):
             with self.subTest(override=override), self.assertRaises(ValueError):

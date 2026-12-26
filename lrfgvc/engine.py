@@ -117,7 +117,7 @@ def optimizer(model, cfg):
     )
 
 
-def train_epoch(model, optim, loader, cfg, device, epoch, scaler, smoke=False):
+def train_epoch(model, optim, loader, cfg, device, epoch, scaler, smoke=False, teacher=None):
     model.train()
     metrics = Counter()
     n = 0
@@ -136,7 +136,7 @@ def train_epoch(model, optim, loader, cfg, device, epoch, scaler, smoke=False):
         with torch.autocast(
             device_type=device.type, enabled=scaler.is_enabled(), dtype=torch.float16
         ):
-            loss, stats = objective(model, x, y, rest[0] if rest else None, cfg)
+            loss, stats = objective(model, x, y, rest[0] if rest else None, cfg, teacher)
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Non-finite training loss at epoch {epoch + 1}, batch {i}")
         scaler.scale(loss / micro).backward()
@@ -276,6 +276,8 @@ def execute(args):
     )
     if args.command == "eval":
         meta["training_env"] = checkpoint["env"]
+        if "teacher" in checkpoint:
+            meta["teacher"] = checkpoint["teacher"]
         official = args.split == "test"
         ds = dataset(args, cfg, test if official else val, official_test=official)
         selections = []
@@ -289,12 +291,26 @@ def execute(args):
         with capture:
             result = measure(model, make_loader(args, cfg, ds), device, classes, directory)
         if selections:
-            np.save(directory / "part_indices.npy", torch.cat(selections).numpy(), allow_pickle=False)
+            np.save(
+                directory / "part_indices.npy", torch.cat(selections).numpy(), allow_pickle=False
+            )
         report = {**meta, "epoch": checkpoint["epoch"], "split": args.split, "metrics": result}
         write_json(directory / "evaluation.json", report)
         print(result)
         return
 
+    teacher = None
+    teacher_path = getattr(args, "teacher", None)
+    if cfg.distill != "off":
+        from .transfg.distill import load_teacher
+
+        if teacher_path is None:
+            raise ValueError("Pass --teacher for distillation, including when resuming")
+        teacher, meta["teacher"] = load_teacher(cfg, info, teacher_path, device)
+        if checkpoint and checkpoint.get("teacher") != meta["teacher"]:
+            raise ValueError("Distillation teacher changed since this run started")
+    elif teacher_path is not None:
+        raise ValueError("--teacher requires a distillation mode")
     optim = optimizer(model, cfg)
     scaler = torch.amp.GradScaler("cuda", enabled=cfg.amp and device.type == "cuda")
     start, best = 0, -1.0
@@ -316,7 +332,15 @@ def execute(args):
         if smoke:
             old = model.head.weight.detach().clone()
         metrics = train_epoch(
-            model, optim, make_loader(args, cfg, tr, epoch), cfg, device, epoch, scaler, smoke
+            model,
+            optim,
+            make_loader(args, cfg, tr, epoch),
+            cfg,
+            device,
+            epoch,
+            scaler,
+            smoke,
+            teacher,
         )
         rec = dict(epoch=epoch + 1, train=metrics)
         if smoke:

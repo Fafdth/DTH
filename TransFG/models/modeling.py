@@ -311,7 +311,7 @@ class Encoder(nn.Module):
         self.part_layer = Block(config)
         self.part_norm = LayerNorm(config.hidden_size, eps=1e-6)
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states, *, return_regions=False):
         attn_weights = []
         for layer in self.layer:
             hidden_states, weights = layer(hidden_states)
@@ -336,6 +336,8 @@ class Encoder(nn.Module):
         part_states, part_weights = self.part_layer(concat)
         part_encoded = self.part_norm(part_states)   
 
+        if return_regions:
+            return part_encoded, hidden_states, indices
         return part_encoded
 
 class Transformer(nn.Module):
@@ -344,10 +346,9 @@ class Transformer(nn.Module):
         self.embeddings = Embeddings(config, img_size=img_size)
         self.encoder = Encoder(config)
 
-    def forward(self, input_ids):
+    def forward(self, input_ids, *, return_regions=False):
         embedding_output = self.embeddings(input_ids)
-        part_encoded = self.encoder(embedding_output)
-        return part_encoded
+        return self.encoder(embedding_output, return_regions=return_regions)
 
 class VisionTransformer(nn.Module):
     def __init__(self, config, img_size=224, num_classes=21843, smoothing_value=0, zero_head=False):
@@ -359,7 +360,10 @@ class VisionTransformer(nn.Module):
         self.transformer = Transformer(config, img_size)
         self.part_head = Linear(config.hidden_size, num_classes)
 
-    def forward(self, x, labels=None, *, return_features=False):
+    def forward(self, x, labels=None, *, return_features=False, return_regions=False):
+        if return_regions:
+            part_tokens, patches, indices = self.transformer(x, return_regions=True)
+            return self.part_head(part_tokens[:, 0]), part_tokens[:, 0], patches, indices
         part_tokens = self.transformer(x)
         part_logits = self.part_head(part_tokens[:, 0])
 

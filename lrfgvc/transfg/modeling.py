@@ -17,9 +17,12 @@ class VisionTransformer(source.VisionTransformer):
     def head(self):
         return self.part_head
 
-    def forward(self, x, *, details=False, intervene=False):
+    def forward(self, x, *, details=False, intervene=False, regions=False):
         if intervene:
             raise ValueError("DTH query removal is not defined for TransFG")
+        if regions:
+            logits, features, patches, indices = super().forward(x, return_regions=True)
+            return dict(logits=logits, features=features, patches=patches, indices=indices)
         if details:
             logits, features = super().forward(x, return_features=True)
             return {"features": features, "logits": logits}

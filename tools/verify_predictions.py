@@ -11,8 +11,9 @@ def verify(reference, current):
     before, after = [json.loads((d / "evaluation.json").read_text()) for d in (reference, current)]
     for report in (before, after):
         report["config"].setdefault("part_pool", "peak")
-    for key in ("config", "data", "source", "epoch", "split", "params"):
-        if before[key] != after[key]:
+        report["config"].setdefault("distill", "off")
+    for key in ("config", "data", "source", "epoch", "split", "params", "teacher"):
+        if before.get(key) != after.get(key):
             raise ValueError(f"Evaluation metadata differs: {key}")
     with (
         np.load(reference / "predictions.npz", allow_pickle=False) as old,

@@ -42,6 +42,7 @@ class Config:
     arch: str = "dth"
     patch_stride: int = 16
     part_pool: str = "peak"
+    distill: str = "off"
 
     def validate(self):
         # Catch quoted numerals, typos and YAML truthy strings before launching a run.
@@ -85,9 +86,15 @@ class Config:
             raise ValueError("Unknown TransFG part_pool")
         if self.part_pool != "peak" and self.arch != "transfg":
             raise ValueError("Neighborhood pooling requires TransFG")
+        if self.distill not in ("off", "logits", "parts", "shuffled"):
+            raise ValueError("Unknown distillation mode")
+        if self.distill != "off" and (
+            self.arch != "transfg" or self.second <= self.low or self.shift != 0
+        ):
+            raise ValueError("Use aligned TransFG views with second > low for distillation")
         if self.arch == "transfg":
-            if self.parts or self.second or self.alignment != "off":
-                raise ValueError("Use a single view without DTH query tokens for TransFG")
+            if self.parts or self.alignment != "off" or (self.second and self.distill == "off"):
+                raise ValueError("TransFG uses paired training views only for distillation")
             if not 1 <= self.patch_stride <= 16:
                 raise ValueError("TransFG patch_stride must be between 1 and the patch width (16)")
         elif self.patch_stride != 16:
@@ -131,5 +138,5 @@ def config(file, overrides):
     vals = yaml.safe_load(Path(file).read_text()) if file else {}
     for item in overrides:
         key, val = item.split("=", 1)
-        vals[key] = val if key in ("alignment", "dataset", "method") else yaml.safe_load(val)
+        vals[key] = val if key in ("alignment", "dataset", "method", "distill") else yaml.safe_load(val)
     return Config(**vals).validate()

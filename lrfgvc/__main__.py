@@ -29,6 +29,8 @@ def main():
             p.add_argument("--config", default="configs/vit.yaml")
             p.add_argument("--weights", default="assets/ViT-B_16.npz")
             p.add_argument("--set", nargs="+", default=[], metavar="KEY=VALUE")
+        if name in ("train", "smoke"):
+            p.add_argument("--teacher", help="Frozen TransFG teacher checkpoint for distillation")
         if name == "train":
             p.add_argument(
                 "--resume", action="store_true", help="Resume last.pt with its stored config"

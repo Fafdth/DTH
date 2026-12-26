@@ -45,14 +45,23 @@ def support(out, target, mode):
     return w / w.sum(1, keepdim=True).clamp_min(1e-8)
 
 
-def objective(model, x, y, second, cfg):
-    pair = second is not None
+def objective(model, x, y, second, cfg, teacher=None):
     mode = cfg.alignment
-    if mode != "off" and not pair:
-        raise ValueError("Alignment needs two views")
-    images = torch.cat((x, second)) if pair else x
-    labels = y.repeat(2) if pair else y
-    out = model(images, details=True, intervene=mode in ("stable", "reference", "permuted"))
+    if teacher is None:
+        pair = second is not None
+        if mode != "off" and not pair:
+            raise ValueError("Alignment needs two views")
+        images = torch.cat((x, second)) if pair else x
+        labels = y.repeat(2) if pair else y
+        out = model(images, details=True, intervene=mode in ("stable", "reference", "permuted"))
+    else:
+        if second is None:
+            raise ValueError("Distillation requires a teacher view")
+        regions = cfg.distill in ("parts", "shuffled")
+        with torch.no_grad():
+            targets = teacher(second, details=True, regions=regions)
+        labels = y
+        out = model(x, details=True, regions=regions)
     logits = out["logits"].float()
     loss = F.cross_entropy(logits, labels)
     stats = {"ce": loss.detach(), "top1": (logits[: len(y)].argmax(1) == y).float().mean() * 100}
@@ -91,5 +100,11 @@ def objective(model, x, y, second, cfg):
     if mode != "off":
         stats["align"] = align.detach()
         loss = loss + cfg.align_weight * align
+    if teacher is not None:
+        from .transfg.distill import distillation
+
+        kd_loss, kd_stats = distillation(out, targets, y, cfg.distill)
+        stats.update(kd_stats)
+        loss = loss + kd_loss
     stats["loss"] = loss.detach()
     return loss, stats
