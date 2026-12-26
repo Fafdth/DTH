@@ -14,6 +14,8 @@ from lrfgvc.engine import prepare, write_json
 from .transfg_round2 import CONFIG, read_json, run_job
 
 PLAN = [(1, "teacher"), (2, "logits"), (2, "parts"), (2, "shuffled"), (3, "logits"), (3, "parts")]
+CUB_FOLLOWUP = [(1, "teacher"), (3, "logits"), (3, "parts"), (3, "shuffled")]
+DOGS_FOLLOWUP = [(1, "teacher"), (1, "logits"), (1, "parts"), (1, "shuffled")]
 
 
 def file_hash(path):
@@ -40,8 +42,8 @@ def base_score(path, expected):
 def bundle(out, rows, files):
     summary = out / "summary.md"
     lines = [
-        "| Run | Seed | Status | Best epoch | Top-1 | Top-5 | Δ vs fixed | Δ vs logits KD |",
-        "|---|---:|---|---:|---:|---:|---:|---:|",
+        "| Dataset | Run | Seed | Status | Best epoch | Top-1 | Top-5 | Δ vs fixed | Δ vs logits KD | Parts − shuffled |",
+        "|---|---|---:|---|---:|---:|---:|---:|---:|---:|",
     ]
 
     def delta(row, key):
@@ -49,13 +51,16 @@ def bundle(out, rows, files):
         return "—" if value is None else f"{value:+.2f} pp"
 
     for row in rows:
-        label = f"| {row['run']} | {row['seed']} | {row['status']}"
+        status = "reused" if row.get("reused") else row["status"]
+        label = f"| {row['dataset']} | {row['run']} | {row['seed']} | {status}"
         if row["status"] == "completed":
             numbers = f"{row['epoch']} | {row['top1']:.2f}% | {row['top5']:.2f}%"
-            extra = f"{delta(row, 'delta_fixed')} | {delta(row, 'delta_logits')}"
+            extra = " | ".join(
+                delta(row, key) for key in ("delta_fixed", "delta_logits", "delta_shuffled")
+            )
             lines.append(f"{label} | {numbers} | {extra} |")
         else:
-            lines.append(f"{label} | — | — | — | — | — |")
+            lines.append(f"{label} | — | — | — | — | — | — |")
     summary.write_text("\n".join(lines) + "\n", encoding="utf-8")
     manifest = out / "summary.json"
     write_json(manifest, rows)
@@ -73,60 +78,70 @@ def bundle(out, rows, files):
     print(f"\n{summary.read_text(encoding='utf-8')}\nResults ZIP | {final}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path("dataset/CUB_200_2011"))
-    parser.add_argument("--weights", type=Path, required=True)
-    parser.add_argument("--baseline", type=Path, default=Path("runs/transfg-round2"))
-    parser.add_argument("--out", type=Path, default=Path("runs/transfg-round3"))
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
-    args.manifest, args.custom = None, False
-
-    _, val, _, data = prepare(args, config(CONFIG, []))
-    if not val:
-        parser.error("The batch requires a development validation split")
-    source = "google-npz:" + file_hash(args.weights)
-    print(f"CUB-S | val={len(val)} | weights={source}")
-    for step, (seed, mode) in enumerate(PLAN, 1):
+def run_suite(args, dataset, root, plan, out, existing=None):
+    args.root = root
+    overrides = [f"dataset={dataset}", "part_pool=fixed"]
+    try:
+        _, val, _, data = prepare(args, config(CONFIG, overrides))
+        if not val:
+            raise ValueError("The batch requires a development validation split")
+    except (OSError, ValueError) as exc:
+        print(f"{dataset} | data unavailable | {root} | {exc}", flush=True)
+        return [
+            {
+                "dataset": dataset,
+                "run": "data check",
+                "seed": "—",
+                "status": "failed",
+                "reason": str(exc),
+            }
+        ], []
+    print(f"{dataset} | val={len(val)} | weights={args.source}", flush=True)
+    for step, (seed, mode) in enumerate(plan, 1):
         low = 56 if mode == "teacher" else 28
-        print(f"Queue {step}/{len(PLAN)} | {mode} | seed={seed} | {low}→224")
+        reuse = existing is not None and mode != "shuffled"
+        print(
+            f"Queue {step}/{len(plan)} | {mode} | seed={seed} | {low}→224 | "
+            f"{'reuse' if reuse else 'train'}",
+            flush=True,
+        )
     if args.dry_run:
-        return
-    if args.device.startswith("cuda") and not torch.cuda.is_available():
-        parser.error("CUDA is unavailable. Run on a GPU node with your training environment.")
-
-    args.out.mkdir(parents=True, exist_ok=True)
-    rows, files, logits = [], [], {}
+        return [], []
+    rows, files, scores = [], [], {}
+    bundled_baselines = set()
     teacher_path = teacher_record = None
-    for step, (seed, mode) in enumerate(PLAN, 1):
+    namespace = f"{dataset}/" if args.follow_up else ""
+    for step, (seed, mode) in enumerate(plan, 1):
         is_teacher = mode == "teacher"
         label = "teacher-56" if is_teacher else f"student-28-s{seed}-{mode}"
-        directory = args.out / label
-        row = {"run": label, "seed": seed}
+        reuse = existing is not None and mode != "shuffled"
+        directory = (existing if reuse else out) / label
+        row = {"dataset": dataset, "run": label, "mode": mode, "seed": seed}
         rows.append(row)
         if not is_teacher and teacher_path is None:
             row.update(status="skipped", reason="Teacher unavailable")
             continue
-        print(f"\n[{step}/{len(PLAN)}] {label} | seed={seed}", flush=True)
-        overrides = ["part_pool=fixed", f"seed={seed}"]
-        overrides += ["low=56"] if is_teacher else ["second=56", f"distill={mode}"]
-        cfg = config(CONFIG, overrides)
-        expected = {"config": vars(cfg), "data": data, "source": source}
+        print(f"\n[{step}/{len(plan)}] {dataset} | {label} | seed={seed}", flush=True)
+        settings = [*overrides, f"seed={seed}"]
+        settings += ["low=56"] if is_teacher else ["second=56", f"distill={mode}"]
+        cfg = config(CONFIG, settings)
+        expected = {"config": vars(cfg), "data": data, "source": args.source}
         if not is_teacher:
             expected["teacher"] = teacher_record
         try:
-            report = run_job(args, directory, args.root, overrides, expected, teacher=teacher_path)
+            if reuse and not (directory / "val" / "evaluation.json").is_file():
+                raise FileNotFoundError(f"Expected a completed prior run at {directory}")
+            report = run_job(args, directory, root, settings, expected, teacher=teacher_path)
             if is_teacher:
                 path = directory / "train" / "best.pt"
                 teacher_record = {"sha256": file_hash(path), "epoch": report["epoch"], "low": 56}
                 teacher_path = path
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             row.update(status="failed", reason=str(exc))
-            interim = sorted(directory.glob("*.log"))
-            files.extend((path, path.relative_to(args.out)) for path in interim)
+            files.extend(
+                (path, f"{namespace}{label}/{path.name}")
+                for path in sorted(directory.glob("*.log"))
+            )
             print(f"  FAILED | {directory} | {exc}", flush=True)
             continue
 
@@ -135,34 +150,78 @@ def main():
         correct = round(top1 * metrics["n"] / 100)
         row.update(
             status="completed",
+            reused=reuse,
             epoch=report["epoch"],
             n=metrics["n"],
             correct=correct,
             top1=top1,
             top5=metrics["top5"],
         )
+        scores[seed, mode] = top1
         if not is_teacher:
-            previous = args.baseline / f"cub-28-s{seed}-fixed" / "val"
+            previous = args.baseline / f"{dataset}-28-s{seed}-fixed" / "val"
             fixed = base_score(previous / "evaluation.json", expected)
             if fixed is not None:
                 row["delta_fixed"] = top1 - fixed
-                if mode == "logits":
+                if seed not in bundled_baselines:
                     for name in ("evaluation.json", "predictions.npz"):
-                        files.append((previous / name, f"baseline/fixed-s{seed}/{name}"))
-            if mode == "logits":
-                logits[seed] = top1
-            elif seed in logits:
-                row["delta_logits"] = top1 - logits[seed]
+                        files.append((previous / name, f"{namespace}baseline/fixed-s{seed}/{name}"))
+                    bundled_baselines.add(seed)
 
         artifacts = [directory / "val" / name for name in ("evaluation.json", "predictions.npz")]
         artifacts += sorted((directory / "train").glob("epoch-*.json"))
-        files.extend((path, path.relative_to(args.out)) for path in artifacts)
+        files.extend(
+            (path, f"{namespace}{label}/{path.relative_to(directory)}") for path in artifacts
+        )
+        action = "REUSED" if reuse else "BEST"
         print(
-            f"  BEST | epoch={report['epoch']:02d} | Top-1={top1:.2f}% ({correct}/{metrics['n']})"
+            f"  {action} | epoch={report['epoch']:02d} | Top-1={top1:.2f}% ({correct}/{metrics['n']})"
             f" | Top-5={metrics['top5']:.2f}%",
             flush=True,
         )
-    bundle(args.out, rows, files)
+    for row in rows:
+        mode, seed = row["mode"], row["seed"]
+        if row["status"] == "completed" and mode in ("parts", "shuffled"):
+            if (seed, "logits") in scores:
+                row["delta_logits"] = row["top1"] - scores[seed, "logits"]
+            if mode == "parts" and (seed, "shuffled") in scores:
+                row["delta_shuffled"] = row["top1"] - scores[seed, "shuffled"]
+    return rows, files
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path("dataset/CUB_200_2011"))
+    parser.add_argument("--dogs-root", type=Path, default=Path("dataset/dog"))
+    parser.add_argument("--weights", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path, default=Path("runs/transfg-round2"))
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--previous", type=Path, default=Path("runs/transfg-round3"))
+    parser.add_argument("--follow-up", action="store_true", help="CUB shuffle plus Dog-S ablations")
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    args.manifest, args.custom = None, False
+    args.source = "google-npz:" + file_hash(args.weights)
+    if not args.dry_run and args.device.startswith("cuda") and not torch.cuda.is_available():
+        parser.error("CUDA is unavailable. Run on a GPU node with your training environment.")
+    cub_root = args.root
+    if args.follow_up:
+        out = args.out or Path("runs/transfg-round4")
+        rows, files = run_suite(args, "cub", cub_root, CUB_FOLLOWUP, out / "cub", args.previous)
+        dog_rows, dog_files = run_suite(args, "dogs", args.dogs_root, DOGS_FOLLOWUP, out / "dogs")
+        rows.extend(dog_rows)
+        files.extend(dog_files)
+    else:
+        out = args.out or Path("runs/transfg-round3")
+        rows, files = run_suite(args, "cub", cub_root, PLAN, out)
+    if args.dry_run:
+        if any(row["status"] == "failed" for row in rows):
+            raise SystemExit(1)
+        return
+    out.mkdir(parents=True, exist_ok=True)
+    bundle(out, rows, files)
     if any(row["status"] != "completed" for row in rows):
         raise SystemExit(1)
 
