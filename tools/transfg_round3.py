@@ -16,6 +16,9 @@ from .transfg_round2 import CONFIG, read_json, run_job
 PLAN = [(1, "teacher"), (2, "logits"), (2, "parts"), (2, "shuffled"), (3, "logits"), (3, "parts")]
 CUB_FOLLOWUP = [(1, "teacher"), (3, "logits"), (3, "parts"), (3, "shuffled")]
 DOGS_FOLLOWUP = [(1, "teacher"), (1, "logits"), (1, "parts"), (1, "shuffled")]
+DOGS_REPEAT = DOGS_FOLLOWUP + [
+    (seed, mode) for seed in (2, 3) for mode in ("fixed", "logits", "parts", "shuffled")
+]
 
 
 def file_hash(path):
@@ -39,7 +42,7 @@ def base_score(path, expected):
     return None
 
 
-def bundle(out, rows, files):
+def bundle(out, rows, files, *, summarize_seeds=False):
     summary = out / "summary.md"
     lines = [
         "| Dataset | Run | Seed | Status | Best epoch | Top-1 | Top-5 | Δ vs fixed | Δ vs logits KD | Parts − shuffled |",
@@ -61,6 +64,25 @@ def bundle(out, rows, files):
             lines.append(f"{label} | {numbers} | {extra} |")
         else:
             lines.append(f"{label} | — | — | — | — | — | — |")
+    if summarize_seeds:
+        parts = {
+            r["seed"]: r for r in rows if r.get("mode") == "parts" and r["status"] == "completed"
+        }
+        lines.extend(
+            ["", "| Dog-S · parts Top-1 | Mean paired gain | Positive seeds |", "|---|---:|---:|"]
+        )
+        for name, key in (
+            ("vs fixed", "delta_fixed"),
+            ("vs logits KD", "delta_logits"),
+            ("vs shuffled", "delta_shuffled"),
+        ):
+            if all(key in parts.get(seed, {}) for seed in (1, 2, 3)):
+                gains = [parts[seed][key] for seed in (1, 2, 3)]
+                lines.append(
+                    f"| {name} | {sum(gains) / 3:+.2f} pp | {sum(g > 0 for g in gains)}/3 |"
+                )
+            else:
+                lines.append(f"| {name} | incomplete | — |")
     summary.write_text("\n".join(lines) + "\n", encoding="utf-8")
     manifest = out / "summary.json"
     write_json(manifest, rows)
@@ -78,8 +100,9 @@ def bundle(out, rows, files):
     print(f"\n{summary.read_text(encoding='utf-8')}\nResults ZIP | {final}")
 
 
-def run_suite(args, dataset, root, plan, out, existing=None):
+def run_suite(args, dataset, root, plan, out, previous_runs=None):
     args.root = root
+    previous_runs = previous_runs or {}
     overrides = [f"dataset={dataset}", "part_pool=fixed"]
     try:
         _, val, _, data = prepare(args, config(CONFIG, overrides))
@@ -97,9 +120,13 @@ def run_suite(args, dataset, root, plan, out, existing=None):
             }
         ], []
     print(f"{dataset} | val={len(val)} | weights={args.source}", flush=True)
+    jobs = []
     for step, (seed, mode) in enumerate(plan, 1):
         low = 56 if mode == "teacher" else 28
-        reuse = existing is not None and mode != "shuffled"
+        label = "teacher-56" if mode == "teacher" else f"student-28-s{seed}-{mode}"
+        directory = previous_runs.get((seed, mode), out) / label
+        reuse = (seed, mode) in previous_runs or (directory / "val" / "evaluation.json").is_file()
+        jobs.append((seed, mode, label, directory, reuse))
         print(
             f"Queue {step}/{len(plan)} | {mode} | seed={seed} | {low}→224 | "
             f"{'reuse' if reuse else 'train'}",
@@ -110,28 +137,36 @@ def run_suite(args, dataset, root, plan, out, existing=None):
     rows, files, scores = [], [], {}
     bundled_baselines = set()
     teacher_path = teacher_record = None
-    namespace = f"{dataset}/" if args.follow_up else ""
-    for step, (seed, mode) in enumerate(plan, 1):
+    namespace = f"{dataset}/" if args.follow_up or args.repeat_dogs else ""
+    for step, (seed, mode, label, directory, reuse) in enumerate(jobs, 1):
         is_teacher = mode == "teacher"
-        label = "teacher-56" if is_teacher else f"student-28-s{seed}-{mode}"
-        reuse = existing is not None and mode != "shuffled"
-        directory = (existing if reuse else out) / label
+        uses_teacher = mode in ("logits", "parts", "shuffled")
         row = {"dataset": dataset, "run": label, "mode": mode, "seed": seed}
         rows.append(row)
-        if not is_teacher and teacher_path is None:
+        if uses_teacher and teacher_path is None:
             row.update(status="skipped", reason="Teacher unavailable")
             continue
         print(f"\n[{step}/{len(plan)}] {dataset} | {label} | seed={seed}", flush=True)
         settings = [*overrides, f"seed={seed}"]
-        settings += ["low=56"] if is_teacher else ["second=56", f"distill={mode}"]
+        if is_teacher:
+            settings.append("low=56")
+        elif uses_teacher:
+            settings.extend(["second=56", f"distill={mode}"])
         cfg = config(CONFIG, settings)
         expected = {"config": vars(cfg), "data": data, "source": args.source}
-        if not is_teacher:
+        if uses_teacher:
             expected["teacher"] = teacher_record
         try:
             if reuse and not (directory / "val" / "evaluation.json").is_file():
                 raise FileNotFoundError(f"Expected a completed prior run at {directory}")
-            report = run_job(args, directory, root, settings, expected, teacher=teacher_path)
+            report = run_job(
+                args,
+                directory,
+                root,
+                settings,
+                expected,
+                teacher=teacher_path if uses_teacher else None,
+            )
             if is_teacher:
                 path = directory / "train" / "best.pt"
                 teacher_record = {"sha256": file_hash(path), "epoch": report["epoch"], "low": 56}
@@ -158,7 +193,7 @@ def run_suite(args, dataset, root, plan, out, existing=None):
             top5=metrics["top5"],
         )
         scores[seed, mode] = top1
-        if not is_teacher:
+        if uses_teacher and (seed, "fixed") not in plan:
             previous = args.baseline / f"{dataset}-28-s{seed}-fixed" / "val"
             fixed = base_score(previous / "evaluation.json", expected)
             if fixed is not None:
@@ -181,6 +216,8 @@ def run_suite(args, dataset, root, plan, out, existing=None):
         )
     for row in rows:
         mode, seed = row["mode"], row["seed"]
+        if row["status"] == "completed" and mode != "teacher" and (seed, "fixed") in scores:
+            row["delta_fixed"] = row["top1"] - scores[seed, "fixed"]
         if row["status"] == "completed" and mode in ("parts", "shuffled"):
             if (seed, "logits") in scores:
                 row["delta_logits"] = row["top1"] - scores[seed, "logits"]
@@ -196,8 +233,12 @@ def main():
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, default=Path("runs/transfg-round2"))
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--previous", type=Path, default=Path("runs/transfg-round3"))
-    parser.add_argument("--follow-up", action="store_true", help="CUB shuffle plus Dog-S ablations")
+    parser.add_argument("--previous", type=Path, help="Prior batch directory for reused runs")
+    batch = parser.add_mutually_exclusive_group()
+    batch.add_argument("--follow-up", action="store_true", help="CUB shuffle plus Dog-S ablations")
+    batch.add_argument(
+        "--repeat-dogs", action="store_true", help="Repeat four Dog-S arms at seeds 2 and 3"
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
@@ -207,9 +248,19 @@ def main():
     if not args.dry_run and args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA is unavailable. Run on a GPU node with your training environment.")
     cub_root = args.root
-    if args.follow_up:
+    if args.repeat_dogs:
+        previous = (args.previous or Path("runs/transfg-round4")) / "dogs"
+        checkpoint = previous / "teacher-56" / "train" / "best.pt"
+        if not checkpoint.is_file():
+            parser.error(f"Round 4 Dog-S teacher checkpoint required at {checkpoint}")
+        out = args.out or Path("runs/transfg-round5")
+        reused = {job: previous for job in DOGS_FOLLOWUP}
+        rows, files = run_suite(args, "dogs", args.dogs_root, DOGS_REPEAT, out / "dogs", reused)
+    elif args.follow_up:
         out = args.out or Path("runs/transfg-round4")
-        rows, files = run_suite(args, "cub", cub_root, CUB_FOLLOWUP, out / "cub", args.previous)
+        previous = args.previous or Path("runs/transfg-round3")
+        reused = {job: previous for job in CUB_FOLLOWUP if job[1] != "shuffled"}
+        rows, files = run_suite(args, "cub", cub_root, CUB_FOLLOWUP, out / "cub", reused)
         dog_rows, dog_files = run_suite(args, "dogs", args.dogs_root, DOGS_FOLLOWUP, out / "dogs")
         rows.extend(dog_rows)
         files.extend(dog_files)
@@ -221,7 +272,7 @@ def main():
             raise SystemExit(1)
         return
     out.mkdir(parents=True, exist_ok=True)
-    bundle(out, rows, files)
+    bundle(out, rows, files, summarize_seeds=args.repeat_dogs)
     if any(row["status"] != "completed" for row in rows):
         raise SystemExit(1)
 

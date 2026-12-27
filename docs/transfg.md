@@ -106,6 +106,16 @@ bash scripts/run_transfg_round3.sh --follow-up --weights /path/to/ViT-B_16.npz
 
 脚本从 `runs/transfg-round3` 读取已完成的 CUB-S 验证结果和教师权重。Dog-S 数据根默认是 `dataset/dog`，可用 `--dogs-root` 指定。新增的五组结果与复用对照一同打包到 `runs/transfg-round4/results.zip`，汇总表单列 `Parts − shuffled`。Dog-S 若缺数据，CUB-S 仍会运行，错误原因写进汇总。可用 `--dry-run` 检查数据和任务队列。
 
+### 第五轮 Dog-S 三种子配对复验
+
+```bash
+bash scripts/run_transfg_round3.sh --repeat-dogs --weights /path/to/ViT-B_16.npz
+```
+
+主比较是在同一批 1,200 张开发验证图上，对应部件蒸馏相对错配部件蒸馏的 Top-1 差值。次要比较是对应部件相对仅分类输出蒸馏和无蒸馏固定融合的差值。每个学生种子都单独选取验证 Top-1 最高的轮次。汇总表逐种子列出结果，并报告三个种子的平均配对差值及正增益种子数；缺少某一对照时，该项均值显示为 `incomplete`。
+
+批任务复用第四轮的 56 教师和三个 seed=1 学生结果。seed=2 和 seed=3 各训练四组 28 学生，依次为固定融合、仅分类输出蒸馏、对应部件蒸馏、错配部件蒸馏。沿用同一教师检查点、数据划分和训练参数。保留 `runs/transfg-round4/dogs/`（含教师的 `train/best.pt`）及第二轮的 seed=1 固定融合验证结果。可用 `--previous` 和 `--baseline` 分别指定第四轮和第二轮的批任务根目录。相同命令可继续未完成的队列，默认归档到 `runs/transfg-round5/results.zip`。
+
 ## 训练协议
 
 官方 CUB 示例从原图缩放到 600×600 后裁剪到 448×448。本项目使用 DTH 的低分辨率流程，先缩放短边到 256，训练随机裁剪、验证中心裁剪 224，再用双线性插值降到 28×28 并上采样到 224×224，像素归一化到 [-1, 1]。模型采用官方默认 dropout 0.1。训练使用 PyTorch 原生混合精度和 DTH 的 SGD 调度，50 轮、预热 5 轮、学习率 0.03、权重衰减 0.0001。部件选择的矩阵乘法及对比损失使用 FP32。[默认配置](../configs/transfg.yaml) · [数据协议](protocol.md)
