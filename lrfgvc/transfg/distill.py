@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F
 
-from lrfgvc.config import Config
+from lrfgvc.config import FEATURE_DISTILLATION, Config
 from TransFG.models.modeling import neighbor_tokens
 
 
@@ -45,12 +45,22 @@ def distillation(student, teacher, labels, mode):
     )
     loss = 0.5 * kd
     stats = {"kd": kd.detach(), "teacher_top1": 100 * correct.float().mean()}
-    if mode in ("parts", "shuffled"):
-        regions = teacher["indices"]
-        source = neighbor_tokens(student["patches"].float(), regions)
-        target = neighbor_tokens(teacher["patches"].detach().float(), regions)
-        if mode == "shuffled":
-            target = target.roll(1, dims=1)
+    if mode in FEATURE_DISTILLATION:
+        source = student["patches"].float()
+        target = teacher["patches"].detach().float()
+        if mode == "pooled-grid":
+            # The first token is CLS. Give every spatial patch equal weight.
+            source = source[:, 1:].mean(1, keepdim=True)
+            target = target[:, 1:].mean(1, keepdim=True)
+        else:
+            regions = teacher["indices"]
+            source = neighbor_tokens(source, regions)
+            target = neighbor_tokens(target, regions)
+            if mode == "pooled-parts":
+                source = source.mean(1, keepdim=True)
+                target = target.mean(1, keepdim=True)
+            elif mode == "shuffled":
+                target = target.roll(1, dims=1)
         distance = 1 - F.cosine_similarity(source, target, dim=-1)
         # Average over the entire batch, keeping the weight independent of coverage.
         local = (distance.mean(1) * correct).mean()

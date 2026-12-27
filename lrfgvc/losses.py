@@ -3,6 +3,8 @@
 import torch
 from torch.nn import functional as F
 
+from .config import FEATURE_DISTILLATION
+
 
 def overlap(attention, k):
     """Penalize the weaker response only on pairwise shared top-k patches."""
@@ -57,7 +59,7 @@ def objective(model, x, y, second, cfg, teacher=None):
     else:
         if second is None:
             raise ValueError("Distillation requires a teacher view")
-        regions = cfg.distill in ("parts", "shuffled")
+        regions = cfg.distill in FEATURE_DISTILLATION
         with torch.no_grad():
             targets = teacher(second, details=True, regions=regions)
         labels = y

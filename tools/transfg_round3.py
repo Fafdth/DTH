@@ -8,7 +8,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import torch
 
-from lrfgvc.config import Config, config
+from lrfgvc.config import FEATURE_DISTILLATION, Config, config
 from lrfgvc.engine import prepare, write_json
 
 from .transfg_round2 import CONFIG, read_json, run_job
@@ -19,6 +19,38 @@ DOGS_FOLLOWUP = [(1, "teacher"), (1, "logits"), (1, "parts"), (1, "shuffled")]
 DOGS_REPEAT = DOGS_FOLLOWUP + [
     (seed, mode) for seed in (2, 3) for mode in ("fixed", "logits", "parts", "shuffled")
 ]
+POOL_SEEDS = {"cub": (2, 3), "dogs": (1, 2, 3)}
+
+
+def pooled_comparisons(rows):
+    """Report paired Top-1 changes; require every planned seed for a dataset mean."""
+    scores = {
+        (r["dataset"], r["seed"], r["mode"]): r["top1"] for r in rows if r["status"] == "completed"
+    }
+    lines = [
+        "",
+        "| Pooled parts · Δ Top-1 (pp) | Seed | vs pooled grid | vs aligned parts | vs logits KD |",
+        "|---|---|---:|---:|---:|",
+    ]
+    for dataset, seeds in POOL_SEEDS.items():
+        gains = {control: [] for control in ("pooled-grid", "parts", "logits")}
+        for seed in seeds:
+            row = [dataset, str(seed)]
+            pooled = scores.get((dataset, seed, "pooled-parts"))
+            for control, values in gains.items():
+                baseline = scores.get((dataset, seed, control))
+                if pooled is None or baseline is None:
+                    row.append("—")
+                else:
+                    values.append(pooled - baseline)
+                    row.append(f"{values[-1]:+.2f}")
+            lines.append("| " + " | ".join(row) + " |")
+        means = [
+            f"{sum(v) / len(seeds):+.2f}" if len(v) == len(seeds) else "incomplete"
+            for v in gains.values()
+        ]
+        lines.append("| " + " | ".join([dataset, "mean", *means]) + " |")
+    return lines
 
 
 def file_hash(path):
@@ -42,7 +74,7 @@ def base_score(path, expected):
     return None
 
 
-def bundle(out, rows, files, *, summarize_seeds=False):
+def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=()):
     summary = out / "summary.md"
     lines = [
         "| Dataset | Run | Seed | Status | Best epoch | Top-1 | Top-5 | Δ vs fixed | Δ vs logits KD | Parts − shuffled |",
@@ -83,6 +115,7 @@ def bundle(out, rows, files, *, summarize_seeds=False):
                 )
             else:
                 lines.append(f"| {name} | incomplete | — |")
+    lines.extend(extra_lines)
     summary.write_text("\n".join(lines) + "\n", encoding="utf-8")
     manifest = out / "summary.json"
     write_json(manifest, rows)
@@ -137,10 +170,10 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
     rows, files, scores = [], [], {}
     bundled_baselines = set()
     teacher_path = teacher_record = None
-    namespace = f"{dataset}/" if args.follow_up or args.repeat_dogs else ""
+    namespace = f"{dataset}/" if args.follow_up or args.repeat_dogs or args.pool_targets else ""
     for step, (seed, mode, label, directory, reuse) in enumerate(jobs, 1):
         is_teacher = mode == "teacher"
-        uses_teacher = mode in ("logits", "parts", "shuffled")
+        uses_teacher = mode in ("logits", *FEATURE_DISTILLATION)
         row = {"dataset": dataset, "run": label, "mode": mode, "seed": seed}
         rows.append(row)
         if uses_teacher and teacher_path is None:
@@ -218,11 +251,35 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
         mode, seed = row["mode"], row["seed"]
         if row["status"] == "completed" and mode != "teacher" and (seed, "fixed") in scores:
             row["delta_fixed"] = row["top1"] - scores[seed, "fixed"]
-        if row["status"] == "completed" and mode in ("parts", "shuffled"):
+        if row["status"] == "completed" and mode in FEATURE_DISTILLATION:
             if (seed, "logits") in scores:
                 row["delta_logits"] = row["top1"] - scores[seed, "logits"]
             if mode == "parts" and (seed, "shuffled") in scores:
                 row["delta_shuffled"] = row["top1"] - scores[seed, "shuffled"]
+    return rows, files
+
+
+def run_pooled(args, out):
+    history = args.previous or Path("runs")
+    roots = {"cub": args.root, "dogs": args.dogs_root}
+    rows, files = [], []
+    for dataset, seeds in POOL_SEEDS.items():
+        teacher = (
+            history / "transfg-round3" if dataset == "cub" else history / "transfg-round4" / "dogs"
+        )
+        reused = {(1, "teacher"): teacher}
+        plan = list(reused)
+        for seed in seeds:
+            in_round5 = dataset == "dogs" and seed != 1
+            previous = history / "transfg-round5" / "dogs" if in_round5 else teacher
+            controls = ("fixed", "logits", "parts") if in_round5 else ("logits", "parts")
+            for mode in controls:
+                reused[seed, mode] = previous
+                plan.append((seed, mode))
+            plan.extend([(seed, "pooled-grid"), (seed, "pooled-parts")])
+        subset, artifacts = run_suite(args, dataset, roots[dataset], plan, out / dataset, reused)
+        rows.extend(subset)
+        files.extend(artifacts)
     return rows, files
 
 
@@ -239,6 +296,11 @@ def main():
     batch.add_argument(
         "--repeat-dogs", action="store_true", help="Repeat four Dog-S arms at seeds 2 and 3"
     )
+    batch.add_argument(
+        "--pool-targets",
+        action="store_true",
+        help="Pooled regions vs all patches on CUB-S and Dog-S",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
@@ -248,7 +310,10 @@ def main():
     if not args.dry_run and args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA is unavailable. Run on a GPU node with your training environment.")
     cub_root = args.root
-    if args.repeat_dogs:
+    if args.pool_targets:
+        out = args.out or Path("runs/transfg-round6")
+        rows, files = run_pooled(args, out)
+    elif args.repeat_dogs:
         previous = (args.previous or Path("runs/transfg-round4")) / "dogs"
         checkpoint = previous / "teacher-56" / "train" / "best.pt"
         if not checkpoint.is_file():
@@ -272,7 +337,13 @@ def main():
             raise SystemExit(1)
         return
     out.mkdir(parents=True, exist_ok=True)
-    bundle(out, rows, files, summarize_seeds=args.repeat_dogs)
+    bundle(
+        out,
+        rows,
+        files,
+        summarize_seeds=args.repeat_dogs,
+        extra_lines=pooled_comparisons(rows) if args.pool_targets else (),
+    )
     if any(row["status"] != "completed" for row in rows):
         raise SystemExit(1)
 

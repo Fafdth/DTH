@@ -179,6 +179,37 @@ class TransFG(unittest.TestCase):
         self.assertTrue(all(p.grad is None for p in teacher.parameters()))
         self.assertGreater(student.head.weight.grad.abs().sum().item(), 0)
 
+    def test_pooled_distillation_selects_tokens_before_cosine(self):
+        from lrfgvc.transfg.distill import distillation
+
+        rng = torch.Generator().manual_seed(9)
+        x = torch.randn(2, 17, 5, generator=rng, requires_grad=True)
+        y = torch.randn(2, 17, 5, generator=rng, requires_grad=True)
+        logits = torch.tensor([[2.0, 0.0], [0.0, 2.0]])
+        labels = torch.tensor([0, 0])  # Only image 0 is eligible for feature KD.
+        regions = torch.tensor([[0, 15, 0], [4, 12, 13]])
+        student = {"logits": logits, "patches": x}
+        teacher = {"logits": logits, "patches": y, "indices": regions}
+        for mode in ("pooled-grid", "pooled-parts"):
+            with self.subTest(mode=mode):
+
+                def descriptor(tokens):
+                    if mode == "pooled-grid":
+                        return tokens[0, 1:].mean(0)
+                    # Teacher head peaks at opposite corners, with one repeated peak.
+                    tl = tokens[0, [1, 2, 5, 6]].mean(0)
+                    br = tokens[0, [11, 12, 15, 16]].mean(0)
+                    return (2 * tl + br) / 3
+
+                loss, stats = distillation(student, teacher, labels, mode)
+                expected = (1 - F.cosine_similarity(descriptor(x), descriptor(y), dim=0)) / 2
+                torch.testing.assert_close(stats["kd_parts"], expected)
+                torch.testing.assert_close(loss, 0.25 * expected)
+                grad, teacher_grad = torch.autograd.grad(loss, (x, y), allow_unused=True)
+                self.assertIsNone(teacher_grad)
+                self.assertGreater(grad[0, 1:].abs().sum().item(), 0)
+                self.assertEqual(grad[:, 0].abs().sum().item() + grad[1].abs().sum().item(), 0)
+
     def test_transfg_rejects_incompatible_settings(self):
         for override in ("batch=0", "second=56", "parts=4", "patch_stride=18", "arch=unknown"):
             with self.subTest(override=override), self.assertRaises(ValueError):
