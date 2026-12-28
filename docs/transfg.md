@@ -135,6 +135,25 @@ bash scripts/run_transfg_round3.sh --pool-targets --weights /path/to/ViT-B_16.np
 
 首要比较为 `pooled-parts − pooled-grid`，衡量教师选区加权相对全图均匀汇聚的作用。其次比较 `pooled-parts − parts`，衡量先汇聚再匹配相对逐头匹配的作用。若两个数据集都缺少选区优势，优先保留较简单的全图汇聚作为后续对照。
 
+### 第七轮 Car-S 与 Nabird-S 跨数据集复验
+
+```bash
+bash scripts/run_transfg_round3.sh --transfer --weights /path/to/ViT-B_16.npz
+```
+
+沿用 28→224 学生和同裁剪 56→224 教师的开发协议。Car-S 和 Nabird-S 分别从同一份预训练模型训练各自的教师和学生。每个数据集有一个 seed=1 的固定融合教师，以及 seed=1、2 各四个学生，共 18 次训练。
+
+| 学生 | 图块选择与训练监督 |
+|---|---|
+| `peak` | 原版 TransFG 的峰值选点，在本项目的低分辨率训练协议下微调 |
+| `fixed` | 固定邻域融合，使用分类损失和 TransFG 对比损失 |
+| `pooled-grid` | 在 fixed 上加入分类输出蒸馏和全图图块均值蒸馏 |
+| `parts` | 在 fixed 上加入相同的分类输出蒸馏，在教师选区逐部件计算特征距离 |
+
+首要比较为同种子的 `parts − pooled-grid`。两组使用同一冻结教师，检验逐部件监督相对全图监督的增益。另外报告 `parts − fixed` 和 `parts − peak`。单独列出两个数据集各自的逐种子差值和均值。实验沿用 50 轮训练和内部验证 Top-1 选轮规则。正式测试另行运行。[数据划分和目录格式](protocol.md)
+
+默认读取 `dataset/car` 和 `dataset/nabirds`。使用 `--cars-root` 和 `--nabirds-root` 可分别指定数据根目录。加上 `--dry-run` 可核对数据和队列。训练中断后可以原命令重启，最终归档到 `runs/transfg-round7/results.zip`。
+
 ## 训练协议
 
 官方 CUB 示例从原图缩放到 600×600 后裁剪到 448×448。本项目使用 DTH 的低分辨率流程，先缩放短边到 256，训练随机裁剪、验证中心裁剪 224，再用双线性插值降到 28×28 并上采样到 224×224，像素归一化到 [-1, 1]。模型采用官方默认 dropout 0.1。训练使用 PyTorch 原生混合精度和 DTH 的 SGD 调度，50 轮、预热 5 轮、学习率 0.03、权重衰减 0.0001。部件选择的矩阵乘法及对比损失使用 FP32。[默认配置](../configs/transfg.yaml) · [数据协议](protocol.md)

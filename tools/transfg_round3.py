@@ -20,29 +20,31 @@ DOGS_REPEAT = DOGS_FOLLOWUP + [
     (seed, mode) for seed in (2, 3) for mode in ("fixed", "logits", "parts", "shuffled")
 ]
 POOL_SEEDS = {"cub": (2, 3), "dogs": (1, 2, 3)}
+TRANSFER_SEEDS = {"cars": (1, 2), "nabirds": (1, 2)}
 
 
-def pooled_comparisons(rows):
+def paired_comparisons(rows, seeds_by_dataset, target, controls):
     """Report paired Top-1 changes; require every planned seed for a dataset mean."""
     scores = {
         (r["dataset"], r["seed"], r["mode"]): r["top1"] for r in rows if r["status"] == "completed"
     }
+    heading = " | ".join(f"vs {control}" for control in controls)
     lines = [
         "",
-        "| Pooled parts · Δ Top-1 (pp) | Seed | vs pooled grid | vs aligned parts | vs logits KD |",
-        "|---|---|---:|---:|---:|",
+        f"| {target} · Δ Top-1 (pp) | Seed | {heading} |",
+        "|---|---|" + "---:|" * len(controls),
     ]
-    for dataset, seeds in POOL_SEEDS.items():
-        gains = {control: [] for control in ("pooled-grid", "parts", "logits")}
+    for dataset, seeds in seeds_by_dataset.items():
+        gains = {control: [] for control in controls}
         for seed in seeds:
             row = [dataset, str(seed)]
-            pooled = scores.get((dataset, seed, "pooled-parts"))
+            score = scores.get((dataset, seed, target))
             for control, values in gains.items():
                 baseline = scores.get((dataset, seed, control))
-                if pooled is None or baseline is None:
+                if score is None or baseline is None:
                     row.append("—")
                 else:
-                    values.append(pooled - baseline)
+                    values.append(score - baseline)
                     row.append(f"{values[-1]:+.2f}")
             lines.append("| " + " | ".join(row) + " |")
         means = [
@@ -136,9 +138,9 @@ def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=()):
 def run_suite(args, dataset, root, plan, out, previous_runs=None):
     args.root = root
     previous_runs = previous_runs or {}
-    overrides = [f"dataset={dataset}", "part_pool=fixed"]
+    dataset_option = f"dataset={dataset}"
     try:
-        _, val, _, data = prepare(args, config(CONFIG, overrides))
+        _, val, _, data = prepare(args, config(CONFIG, [dataset_option]))
         if not val:
             raise ValueError("The batch requires a development validation split")
     except (OSError, ValueError) as exc:
@@ -170,7 +172,8 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
     rows, files, scores = [], [], {}
     bundled_baselines = set()
     teacher_path = teacher_record = None
-    namespace = f"{dataset}/" if args.follow_up or args.repeat_dogs or args.pool_targets else ""
+    grouped = args.follow_up or args.repeat_dogs or args.pool_targets or args.transfer
+    namespace = f"{dataset}/" if grouped else ""
     for step, (seed, mode, label, directory, reuse) in enumerate(jobs, 1):
         is_teacher = mode == "teacher"
         uses_teacher = mode in ("logits", *FEATURE_DISTILLATION)
@@ -180,7 +183,8 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
             row.update(status="skipped", reason="Teacher unavailable")
             continue
         print(f"\n[{step}/{len(plan)}] {dataset} | {label} | seed={seed}", flush=True)
-        settings = [*overrides, f"seed={seed}"]
+        pool = "peak" if mode == "peak" else "fixed"
+        settings = [dataset_option, f"part_pool={pool}", f"seed={seed}"]
         if is_teacher:
             settings.append("low=56")
         elif uses_teacher:
@@ -287,6 +291,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("dataset/CUB_200_2011"))
     parser.add_argument("--dogs-root", type=Path, default=Path("dataset/dog"))
+    parser.add_argument("--cars-root", type=Path, default=Path("dataset/car"))
+    parser.add_argument("--nabirds-root", type=Path, default=Path("dataset/nabirds"))
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, default=Path("runs/transfg-round2"))
     parser.add_argument("--out", type=Path)
@@ -301,6 +307,11 @@ def main():
         action="store_true",
         help="Pooled regions vs all patches on CUB-S and Dog-S",
     )
+    batch.add_argument(
+        "--transfer",
+        action="store_true",
+        help="Evaluate peak, fixed, pooled-grid and parts on Car-S and Nabird-S",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
@@ -310,9 +321,26 @@ def main():
     if not args.dry_run and args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA is unavailable. Run on a GPU node with your training environment.")
     cub_root = args.root
-    if args.pool_targets:
+    comparisons = []
+    if args.transfer:
+        out = args.out or Path("runs/transfg-round7")
+        roots = {"cars": args.cars_root, "nabirds": args.nabirds_root}
+        rows, files = [], []
+        controls = ("pooled-grid", "fixed", "peak")
+        for dataset, seeds in TRANSFER_SEEDS.items():
+            plan = [(1, "teacher")] + [
+                (seed, mode) for seed in seeds for mode in ("peak", "fixed", "pooled-grid", "parts")
+            ]
+            subset, artifacts = run_suite(args, dataset, roots[dataset], plan, out / dataset)
+            rows.extend(subset)
+            files.extend(artifacts)
+        comparisons = paired_comparisons(rows, TRANSFER_SEEDS, "parts", controls)
+    elif args.pool_targets:
         out = args.out or Path("runs/transfg-round6")
         rows, files = run_pooled(args, out)
+        comparisons = paired_comparisons(
+            rows, POOL_SEEDS, "pooled-parts", ("pooled-grid", "parts", "logits")
+        )
     elif args.repeat_dogs:
         previous = (args.previous or Path("runs/transfg-round4")) / "dogs"
         checkpoint = previous / "teacher-56" / "train" / "best.pt"
@@ -342,7 +370,7 @@ def main():
         rows,
         files,
         summarize_seeds=args.repeat_dogs,
-        extra_lines=pooled_comparisons(rows) if args.pool_targets else (),
+        extra_lines=comparisons,
     )
     if any(row["status"] != "completed" for row in rows):
         raise SystemExit(1)
