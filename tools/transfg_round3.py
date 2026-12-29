@@ -78,9 +78,19 @@ def base_score(path, expected):
 
 def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=()):
     summary = out / "summary.md"
+    columns = [
+        (key, title)
+        for key, title in (
+            ("delta_fixed", "Δ vs fixed"),
+            ("delta_logits", "Δ vs logits KD"),
+            ("delta_shuffled", "Parts − shuffled"),
+        )
+        if any(row.get(key) is not None for row in rows)
+    ]
     lines = [
-        "| Dataset | Run | Seed | Status | Best epoch | Top-1 | Top-5 | Δ vs fixed | Δ vs logits KD | Parts − shuffled |",
-        "|---|---|---:|---|---:|---:|---:|---:|---:|---:|",
+        "| Dataset | Run | Seed | Status | Best epoch | Top-1 | Top-5 |"
+        + "".join(f" {title} |" for _, title in columns),
+        "|---|---|---:|---|---:|---:|---:|" + "---:|" * len(columns),
     ]
 
     def delta(row, key):
@@ -92,12 +102,10 @@ def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=()):
         label = f"| {row['dataset']} | {row['run']} | {row['seed']} | {status}"
         if row["status"] == "completed":
             numbers = f"{row['epoch']} | {row['top1']:.2f}% | {row['top5']:.2f}%"
-            extra = " | ".join(
-                delta(row, key) for key in ("delta_fixed", "delta_logits", "delta_shuffled")
-            )
-            lines.append(f"{label} | {numbers} | {extra} |")
+            extra = "".join(f" {delta(row, key)} |" for key, _ in columns)
+            lines.append(f"{label} | {numbers} |{extra}")
         else:
-            lines.append(f"{label} | — | — | — | — | — | — |")
+            lines.append(f"{label} |" + " — |" * (3 + len(columns)))
     if summarize_seeds:
         parts = {
             r["seed"]: r for r in rows if r.get("mode") == "parts" and r["status"] == "completed"
@@ -172,11 +180,13 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
     rows, files, scores = [], [], {}
     bundled_baselines = set()
     teacher_path = teacher_record = None
-    grouped = args.follow_up or args.repeat_dogs or args.pool_targets or args.transfer
+    grouped = (
+        args.follow_up or args.repeat_dogs or args.pool_targets or args.transfer or args.decouple
+    )
     namespace = f"{dataset}/" if grouped else ""
     for step, (seed, mode, label, directory, reuse) in enumerate(jobs, 1):
         is_teacher = mode == "teacher"
-        uses_teacher = mode in ("logits", *FEATURE_DISTILLATION)
+        uses_teacher = mode in ("logits", "dkd", *FEATURE_DISTILLATION)
         row = {"dataset": dataset, "run": label, "mode": mode, "seed": seed}
         rows.append(row)
         if uses_teacher and teacher_path is None:
@@ -255,7 +265,7 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
         mode, seed = row["mode"], row["seed"]
         if row["status"] == "completed" and mode != "teacher" and (seed, "fixed") in scores:
             row["delta_fixed"] = row["top1"] - scores[seed, "fixed"]
-        if row["status"] == "completed" and mode in FEATURE_DISTILLATION:
+        if row["status"] == "completed" and mode in ("dkd", *FEATURE_DISTILLATION):
             if (seed, "logits") in scores:
                 row["delta_logits"] = row["top1"] - scores[seed, "logits"]
             if mode == "parts" and (seed, "shuffled") in scores:
@@ -312,6 +322,11 @@ def main():
         action="store_true",
         help="Evaluate peak, fixed, pooled-grid and parts on Car-S and Nabird-S",
     )
+    batch.add_argument(
+        "--decouple",
+        action="store_true",
+        help="Compare standard and decoupled logits KD with and without grid supervision",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
@@ -322,19 +337,37 @@ def main():
         parser.error("CUDA is unavailable. Run on a GPU node with your training environment.")
     cub_root = args.root
     comparisons = []
-    if args.transfer:
-        out = args.out or Path("runs/transfg-round7")
+    if args.transfer or args.decouple:
+        out = args.out or Path("runs/transfg-round8" if args.decouple else "runs/transfg-round7")
         roots = {"cars": args.cars_root, "nabirds": args.nabirds_root}
         rows, files = [], []
-        controls = ("pooled-grid", "fixed", "peak")
+        reference_modes = ("peak", "fixed", "pooled-grid", "parts")
         for dataset, seeds in TRANSFER_SEEDS.items():
-            plan = [(1, "teacher")] + [
-                (seed, mode) for seed in seeds for mode in ("peak", "fixed", "pooled-grid", "parts")
+            references = [(1, "teacher")] + [
+                (seed, mode) for seed in seeds for mode in reference_modes
             ]
-            subset, artifacts = run_suite(args, dataset, roots[dataset], plan, out / dataset)
+            plan = list(references)
+            reused = {}
+            if args.decouple:
+                previous = (args.previous or Path("runs/transfg-round7")) / dataset
+                reused = {job: previous for job in references}
+                plan.extend(
+                    (seed, mode) for seed in seeds for mode in ("logits", "dkd", "pooled-grid-dkd")
+                )
+            subset, artifacts = run_suite(
+                args, dataset, roots[dataset], plan, out / dataset, reused
+            )
             rows.extend(subset)
             files.extend(artifacts)
-        comparisons = paired_comparisons(rows, TRANSFER_SEEDS, "parts", controls)
+        if args.decouple:
+            comparisons = paired_comparisons(
+                rows, TRANSFER_SEEDS, "pooled-grid-dkd", ("pooled-grid", "dkd", "parts")
+            )
+            comparisons += paired_comparisons(rows, TRANSFER_SEEDS, "dkd", ("logits",))
+        else:
+            comparisons = paired_comparisons(
+                rows, TRANSFER_SEEDS, "parts", ("pooled-grid", "fixed", "peak")
+            )
     elif args.pool_targets:
         out = args.out or Path("runs/transfg-round6")
         rows, files = run_pooled(args, out)

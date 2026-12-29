@@ -154,6 +154,23 @@ bash scripts/run_transfg_round3.sh --transfer --weights /path/to/ViT-B_16.npz
 
 默认读取 `dataset/car` 和 `dataset/nabirds`。使用 `--cars-root` 和 `--nabirds-root` 可分别指定数据根目录。加上 `--dry-run` 可核对数据和队列。训练中断后可以原命令重启，最终归档到 `runs/transfg-round7/results.zip`。
 
+### 第八轮分类输出解耦蒸馏
+
+```bash
+bash scripts/run_transfg_round3.sh --decouple --weights /path/to/ViT-B_16.npz
+```
+
+使用 Car-S 和 Nabird-S 第七轮的冻结教师，每个数据集沿用 seed=1、2 和原验证划分。对同一固定融合学生进行两因素消融。
+
+| 分类输出监督 | 仅分类输出蒸馏 | 加全图特征蒸馏 |
+|---|---|---|
+| 普通 KL | `logits`（新训练） | `pooled-grid`（复用） |
+| 解耦 KL | `dkd`（新训练） | `pooled-grid-dkd`（新训练） |
+
+沿用 ViMD 的较清晰视图监督低清学生思路，引入 Zhao 等人的 DKD，分别匹配“真类与其余类”的二分类分布和“其余类内部”的条件分布。普通 KL 中第二项的系数为 1 减去教师软分布的真类概率。这里将两项系数都固定为 1，温度 2、输出蒸馏总损失的外部系数 0.5 与之前一致。该取值用来单独检验解除耦合后的效果。解耦后的实际梯度强度可能改变。分类输出监督作用于所有训练图，原全图特征项仍只在教师预测正确时启用，权重为 0.25。推理使用单个 28→224 学生。[DKD，CVPR 2022](https://doi.org/10.1109/CVPR52688.2022.01165) · [作者代码](https://github.com/megvii-research/mdistiller) · [ViMD，IEEE SPL 2025](https://doi.org/10.1109/LSP.2025.3563441)
+
+首要比较是 `pooled-grid-dkd − pooled-grid` 的同种子验证 Top-1 差值。`dkd − logits` 检验移除特征项后效果是否仍存在，`pooled-grid-dkd − dkd` 衡量解耦蒸馏下全图特征项的增量。保留 `runs/transfg-round7/{cars,nabirds}/`（包括各自教师的 `train/best.pt`）。使用 `--previous` 可指定第七轮批任务根目录。一次命令复用 18 组历史结果并新训练 12 个学生。最终归档为 `runs/transfg-round8/results.zip`。
+
 ## 训练协议
 
 官方 CUB 示例从原图缩放到 600×600 后裁剪到 448×448。本项目使用 DTH 的低分辨率流程，先缩放短边到 256，训练随机裁剪、验证中心裁剪 224，再用双线性插值降到 28×28 并上采样到 224×224，像素归一化到 [-1, 1]。模型采用官方默认 dropout 0.1。训练使用 PyTorch 原生混合精度和 DTH 的 SGD 调度，50 轮、预热 5 轮、学习率 0.03、权重衰减 0.0001。部件选择的矩阵乘法及对比损失使用 FP32。[默认配置](../configs/transfg.yaml) · [数据协议](protocol.md)

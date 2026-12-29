@@ -32,23 +32,50 @@ def load_teacher(cfg, data, path, device):
     return teacher, {"sha256": digest, "epoch": checkpoint["epoch"], "low": teacher_cfg.low}
 
 
+def decoupled_kl(s_logits, t_logits, labels, temperature):
+    """Target-vs-rest and conditional non-target KL, each with coefficient one."""
+    if s_logits.shape[1] < 2:
+        raise ValueError("Decoupled KL requires at least two classes")
+    # Gather C-1 finite logits per image, omitting its ground-truth class.
+    columns = torch.arange(s_logits.shape[1] - 1, device=labels.device)
+    others = columns + (columns >= labels[:, None]).long()
+
+    def distributions(logits):
+        scaled = logits / temperature
+        rest = scaled.gather(1, others)
+        binary = torch.cat((scaled.gather(1, labels[:, None]), rest.logsumexp(1, keepdim=True)), 1)
+        return F.log_softmax(binary, dim=1), F.log_softmax(rest, dim=1)
+
+    s_binary, s_rest = distributions(s_logits)
+    t_binary, t_rest = distributions(t_logits.detach())
+    target_kd = F.kl_div(s_binary, t_binary, log_target=True, reduction="batchmean")
+    rest_kd = F.kl_div(s_rest, t_rest, log_target=True, reduction="batchmean")
+    return temperature**2 * target_kd, temperature**2 * rest_kd
+
+
 def distillation(student, teacher, labels, mode):
     """Return the weighted auxiliary loss and raw metrics for the training log."""
     s_logits = student["logits"].float()
     t_logits = teacher["logits"].detach().float()
     correct = t_logits.argmax(1) == labels
     temperature = 2.0
-    kd = temperature**2 * F.kl_div(
-        F.log_softmax(s_logits / temperature, dim=1),
-        F.softmax(t_logits / temperature, dim=1),
-        reduction="batchmean",
-    )
+    stats = {"teacher_top1": 100 * correct.float().mean()}
+    if mode in ("dkd", "pooled-grid-dkd"):
+        target_kd, rest_kd = decoupled_kl(s_logits, t_logits, labels, temperature)
+        kd = target_kd + rest_kd
+        stats.update(kd_target=target_kd.detach(), kd_nontarget=rest_kd.detach())
+    else:
+        kd = temperature**2 * F.kl_div(
+            F.log_softmax(s_logits / temperature, dim=1),
+            F.softmax(t_logits / temperature, dim=1),
+            reduction="batchmean",
+        )
     loss = 0.5 * kd
-    stats = {"kd": kd.detach(), "teacher_top1": 100 * correct.float().mean()}
+    stats["kd"] = kd.detach()
     if mode in FEATURE_DISTILLATION:
         source = student["patches"].float()
         target = teacher["patches"].detach().float()
-        if mode == "pooled-grid":
+        if mode in ("pooled-grid", "pooled-grid-dkd"):
             # The first token is CLS. Give every spatial patch equal weight.
             source = source[:, 1:].mean(1, keepdim=True)
             target = target[:, 1:].mean(1, keepdim=True)

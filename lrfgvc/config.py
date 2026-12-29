@@ -6,7 +6,7 @@ import yaml
 from .data import COUNTS
 from .model import VisionTransformer
 
-FEATURE_DISTILLATION = ("parts", "shuffled", "pooled-parts", "pooled-grid")
+FEATURE_DISTILLATION = ("parts", "shuffled", "pooled-parts", "pooled-grid", "pooled-grid-dkd")
 
 
 @dataclass
@@ -88,7 +88,7 @@ class Config:
             raise ValueError("Unknown TransFG part_pool")
         if self.part_pool != "peak" and self.arch != "transfg":
             raise ValueError("Neighborhood pooling requires TransFG")
-        if self.distill not in ("off", "logits", *FEATURE_DISTILLATION):
+        if self.distill not in ("off", "logits", "dkd", *FEATURE_DISTILLATION):
             raise ValueError("Unknown distillation mode")
         if self.distill != "off" and (
             self.arch != "transfg" or self.second <= self.low or self.shift != 0

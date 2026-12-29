@@ -210,6 +210,36 @@ class TransFG(unittest.TestCase):
                 self.assertGreater(grad[0, 1:].abs().sum().item(), 0)
                 self.assertEqual(grad[:, 0].abs().sum().item() + grad[1].abs().sum().item(), 0)
 
+    def test_decoupled_kd_non_target_weight_and_grid_control(self):
+        from lrfgvc.transfg.distill import distillation
+
+        # Include every possible target position and one confident teacher error.
+        labels = torch.tensor([0, 1, 2])
+        s = torch.tensor([[0.0, 2.0, -1.0], [-2.0, 1.0, 3.0], [0.0, 2.0, 6.0]], requires_grad=True)
+        t = torch.tensor([[7.0, 2.0, 0.0], [6.0, -2.0, 3.0], [1.0, -2.0, 5.0]], requires_grad=True)
+        kd, stats = distillation({"logits": s}, {"logits": t}, labels, "dkd")
+        ts, tt = (s / 2).softmax(1), (t.detach() / 2).softmax(1)
+        ordinary = (tt * (tt.log() - ts.log())).sum(1)
+        extra = []
+        for p, q, y in zip(tt, ts, labels):
+            mask = torch.arange(3) != y
+            pr, qr = p[mask] / p[mask].sum(), q[mask] / q[mask].sum()
+            extra.append(p[y] * (pr * (pr.log() - qr.log())).sum())
+        # Standard KL downweights conditional KL by 1-p(target). DKD uses 1.
+        expected = 2 * (ordinary + torch.stack(extra)).mean()  # 0.5 outer weight × T²
+        torch.testing.assert_close(kd, expected)
+        torch.testing.assert_close(stats["kd"], stats["kd_target"] + stats["kd_nontarget"])
+        (grad,) = torch.autograd.grad(expected, s)
+        ds, dt = torch.autograd.grad(kd, (s, t), allow_unused=True)
+        torch.testing.assert_close(ds, grad)
+        self.assertIsNone(dt)
+        student = {"logits": s, "patches": torch.randn(3, 5, 4)}
+        teacher = {"logits": t, "patches": torch.randn(3, 5, 4)}
+        _, standard = distillation(student, teacher, labels, "pooled-grid")
+        loss, combined = distillation(student, teacher, labels, "pooled-grid-dkd")
+        torch.testing.assert_close(combined["kd_parts"], standard["kd_parts"])
+        torch.testing.assert_close(loss, kd + 0.25 * standard["kd_parts"])
+
     def test_transfg_rejects_incompatible_settings(self):
         for override in ("batch=0", "second=56", "parts=4", "patch_stride=18", "arch=unknown"):
             with self.subTest(override=override), self.assertRaises(ValueError):
