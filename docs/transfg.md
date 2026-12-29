@@ -171,6 +171,19 @@ bash scripts/run_transfg_round3.sh --decouple --weights /path/to/ViT-B_16.npz
 
 首要比较是 `pooled-grid-dkd − pooled-grid` 的同种子验证 Top-1 差值。`dkd − logits` 检验移除特征项后效果是否仍存在，`pooled-grid-dkd − dkd` 衡量解耦蒸馏下全图特征项的增量。保留 `runs/transfg-round7/{cars,nabirds}/`（包括各自教师的 `train/best.pt`）。使用 `--previous` 可指定第七轮批任务根目录。一次命令复用 18 组历史结果并新训练 12 个学生。最终归档为 `runs/transfg-round8/results.zip`。
 
+### 第九轮 CUB-S 与 Dog-S 解耦蒸馏复验
+
+```bash
+bash scripts/run_transfg_round3.sh --repeat-dkd --weights /path/to/ViT-B_16.npz \
+  --rp281-root dataset/RP_281
+```
+
+沿用第八轮的冻结 56 教师、单视图 28 学生、固定邻域融合、温度 2、解耦两项权重 1 和 50 轮验证选轮规则。CUB-S 使用种子 2、3，Dog-S 使用种子 1、2、3。每个种子新训练 `dkd` 和 `pooled-grid-dkd`，共 10 个学生。第八轮在不同数据集上测试过相同方法，复验前固定全部参数。[DKD，CVPR 2022](https://doi.org/10.1109/CVPR52688.2022.01165)
+
+首要比较为 `dkd − logits`，检验仅替换分类蒸馏项时的验证 Top-1 收益。配套比较为 `pooled-grid-dkd − pooled-grid` 和 `pooled-grid-dkd − dkd`，分别衡量加入特征项后解耦的收益，以及解耦后特征项的增量。单列各数据集每个种子的差值及均值。保留 `runs/transfg-round2` 至 `runs/transfg-round6` 的历史结果，尤其是第三轮 CUB 教师、第四轮 Dog 教师的 `train/best.pt` 和第六轮全图对照的验证文件。可使用 `--previous` 指定包含第 3 至 6 轮批目录的父目录，`--baseline` 指定第 2 轮目录。结果写入 `runs/transfg-round9/results.zip`。
+
+可选的 `--rp281-root` 使用已有的严格数据读取器检查 `rp281.csv`、图像路径、类别及训练与测试计数，并将状态写入归档的 `rp281-manifest.json`。清单缺失时标为 `pending`，两个蒸馏队列继续运行。`manifest_checked` 表示通过工程检查，原始官方划分的来源仍需核实。RP-281 的 56→224 实验单独进行。
+
 ## 训练协议
 
 官方 CUB 示例从原图缩放到 600×600 后裁剪到 448×448。本项目使用 DTH 的低分辨率流程，先缩放短边到 256，训练随机裁剪、验证中心裁剪 224，再用双线性插值降到 28×28 并上采样到 224×224，像素归一化到 [-1, 1]。模型采用官方默认 dropout 0.1。训练使用 PyTorch 原生混合精度和 DTH 的 SGD 调度，50 轮、预热 5 轮、学习率 0.03、权重衰减 0.0001。部件选择的矩阵乘法及对比损失使用 FP32。[默认配置](../configs/transfg.yaml) · [数据协议](protocol.md)

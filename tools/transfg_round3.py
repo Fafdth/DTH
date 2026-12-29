@@ -1,6 +1,7 @@
 """Queue one TransFG teacher and paired student ablations at 28→224."""
 
 import argparse
+import csv
 import hashlib
 import subprocess
 from pathlib import Path
@@ -9,6 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import torch
 
 from lrfgvc.config import FEATURE_DISTILLATION, Config, config
+from lrfgvc.data import fingerprint, records
 from lrfgvc.engine import prepare, write_json
 
 from .transfg_round2 import CONFIG, read_json, run_job
@@ -58,6 +60,22 @@ def paired_comparisons(rows, seeds_by_dataset, target, controls):
 def file_hash(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_rp281(root):
+    """Check the supplied manifest and file layout without opening test images."""
+    try:
+        rows, labels = records(root, "rp281")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, csv.Error) as exc:
+        return {"status": "pending", "reason": str(exc)}
+    train = sum(split == "train" for _, _, split in rows)
+    return {
+        "status": "manifest_checked",
+        "classes": len(labels),
+        "train": train,
+        "test": len(rows) - train,
+        "rows_sha256": fingerprint(rows),
+    }
 
 
 def base_score(path, expected):
@@ -181,7 +199,12 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
     bundled_baselines = set()
     teacher_path = teacher_record = None
     grouped = (
-        args.follow_up or args.repeat_dogs or args.pool_targets or args.transfer or args.decouple
+        args.follow_up
+        or args.repeat_dogs
+        or args.pool_targets
+        or args.transfer
+        or args.decouple
+        or args.repeat_dkd
     )
     namespace = f"{dataset}/" if grouped else ""
     for step, (seed, mode, label, directory, reuse) in enumerate(jobs, 1):
@@ -273,7 +296,7 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
     return rows, files
 
 
-def run_pooled(args, out):
+def run_cub_dogs(args, out):
     history = args.previous or Path("runs")
     roots = {"cub": args.root, "dogs": args.dogs_root}
     rows, files = [], []
@@ -290,7 +313,12 @@ def run_pooled(args, out):
             for mode in controls:
                 reused[seed, mode] = previous
                 plan.append((seed, mode))
-            plan.extend([(seed, "pooled-grid"), (seed, "pooled-parts")])
+            plan.append((seed, "pooled-grid"))
+            if args.repeat_dkd:
+                reused[seed, "pooled-grid"] = history / "transfg-round6" / dataset
+                plan.extend([(seed, "dkd"), (seed, "pooled-grid-dkd")])
+            else:
+                plan.append((seed, "pooled-parts"))
         subset, artifacts = run_suite(args, dataset, roots[dataset], plan, out / dataset, reused)
         rows.extend(subset)
         files.extend(artifacts)
@@ -303,6 +331,9 @@ def main():
     parser.add_argument("--dogs-root", type=Path, default=Path("dataset/dog"))
     parser.add_argument("--cars-root", type=Path, default=Path("dataset/car"))
     parser.add_argument("--nabirds-root", type=Path, default=Path("dataset/nabirds"))
+    parser.add_argument(
+        "--rp281-root", type=Path, help="Also check the RP-281 manifest and image paths"
+    )
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, default=Path("runs/transfg-round2"))
     parser.add_argument("--out", type=Path)
@@ -327,6 +358,11 @@ def main():
         action="store_true",
         help="Compare standard and decoupled logits KD with and without grid supervision",
     )
+    batch.add_argument(
+        "--repeat-dkd",
+        action="store_true",
+        help="Repeat matched DKD comparisons on CUB-S and Dog-S",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
@@ -337,6 +373,12 @@ def main():
         parser.error("CUDA is unavailable. Run on a GPU node with your training environment.")
     cub_root = args.root
     comparisons = []
+    readiness = check_rp281(args.rp281_root) if args.rp281_root is not None else None
+    if readiness is not None:
+        print(
+            f"RP-281 metadata | {readiness['status']} | {readiness.get('reason', args.rp281_root)}",
+            flush=True,
+        )
     if args.transfer or args.decouple:
         out = args.out or Path("runs/transfg-round8" if args.decouple else "runs/transfg-round7")
         roots = {"cars": args.cars_root, "nabirds": args.nabirds_root}
@@ -368,12 +410,20 @@ def main():
             comparisons = paired_comparisons(
                 rows, TRANSFER_SEEDS, "parts", ("pooled-grid", "fixed", "peak")
             )
-    elif args.pool_targets:
-        out = args.out or Path("runs/transfg-round6")
-        rows, files = run_pooled(args, out)
-        comparisons = paired_comparisons(
-            rows, POOL_SEEDS, "pooled-parts", ("pooled-grid", "parts", "logits")
-        )
+    elif args.pool_targets or args.repeat_dkd:
+        out = args.out or Path("runs/transfg-round9" if args.repeat_dkd else "runs/transfg-round6")
+        rows, files = run_cub_dogs(args, out)
+        if args.repeat_dkd:
+            comparisons = paired_comparisons(
+                rows, POOL_SEEDS, "dkd", ("logits", "parts", "pooled-grid")
+            )
+            comparisons += paired_comparisons(
+                rows, POOL_SEEDS, "pooled-grid-dkd", ("pooled-grid", "dkd")
+            )
+        else:
+            comparisons = paired_comparisons(
+                rows, POOL_SEEDS, "pooled-parts", ("pooled-grid", "parts", "logits")
+            )
     elif args.repeat_dogs:
         previous = (args.previous or Path("runs/transfg-round4")) / "dogs"
         checkpoint = previous / "teacher-56" / "train" / "best.pt"
@@ -398,6 +448,11 @@ def main():
             raise SystemExit(1)
         return
     out.mkdir(parents=True, exist_ok=True)
+    if readiness is not None:
+        report = out / "rp281-manifest.json"
+        write_json(report, readiness)
+        files.append((report, report.name))
+        comparisons.extend(["", f"RP-281 metadata | {readiness['status']} | {report.name}"])
     bundle(
         out,
         rows,
