@@ -13,6 +13,8 @@ from lrfgvc.config import FEATURE_DISTILLATION, Config, config
 from lrfgvc.data import fingerprint, records
 from lrfgvc.engine import prepare, write_json
 
+from .compare import compare
+from .rp281_layout import inspect_layout
 from .transfg_round2 import CONFIG, read_json, run_job
 
 PLAN = [(1, "teacher"), (2, "logits"), (2, "parts"), (2, "shuffled"), (3, "logits"), (3, "parts")]
@@ -94,7 +96,7 @@ def base_score(path, expected):
     return None
 
 
-def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=()):
+def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=(), official=False):
     summary = out / "summary.md"
     columns = [
         (key, title)
@@ -105,8 +107,9 @@ def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=()):
         )
         if any(row.get(key) is not None for row in rows)
     ]
+    epoch_label = "Final epoch (test)" if official else "Best epoch"
     lines = [
-        "| Dataset | Run | Seed | Status | Best epoch | Top-1 | Top-5 |"
+        f"| Dataset | Run | Seed | Status | {epoch_label} | Top-1 | Top-5 |"
         + "".join(f" {title} |" for _, title in columns),
         "|---|---|---:|---|---:|---:|---:|" + "---:|" * len(columns),
     ]
@@ -161,13 +164,16 @@ def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=()):
     print(f"\n{summary.read_text(encoding='utf-8')}\nResults ZIP | {final}")
 
 
-def run_suite(args, dataset, root, plan, out, previous_runs=None):
+def run_suite(args, dataset, root, plan, out, previous_runs=None, *, official=False):
     args.root = root
     previous_runs = previous_runs or {}
-    dataset_option = f"dataset={dataset}"
+    options = [f"dataset={dataset}"]
+    split = "test" if official else "val"
+    if official:
+        options.append("val_fraction=0.0")
     try:
-        _, val, _, data = prepare(args, config(CONFIG, [dataset_option]))
-        if not val:
+        _, val, _, data = prepare(args, config(CONFIG, options))
+        if not official and not val:
             raise ValueError("The batch requires a development validation split")
     except (OSError, ValueError) as exc:
         print(f"{dataset} | data unavailable | {root} | {exc}", flush=True)
@@ -180,13 +186,16 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
                 "reason": str(exc),
             }
         ], []
-    print(f"{dataset} | val={len(val)} | weights={args.source}", flush=True)
+    print(
+        f"{dataset} | train={data['train']} | {split}={data[split]} | weights={args.source}",
+        flush=True,
+    )
     jobs = []
     for step, (seed, mode) in enumerate(plan, 1):
         low = 56 if mode == "teacher" else 28
         label = "teacher-56" if mode == "teacher" else f"student-28-s{seed}-{mode}"
         directory = previous_runs.get((seed, mode), out) / label
-        reuse = (seed, mode) in previous_runs or (directory / "val" / "evaluation.json").is_file()
+        reuse = (seed, mode) in previous_runs or (directory / split / "evaluation.json").is_file()
         jobs.append((seed, mode, label, directory, reuse))
         print(
             f"Queue {step}/{len(plan)} | {mode} | seed={seed} | {low}→224 | "
@@ -206,7 +215,7 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
         or args.decouple
         or args.repeat_dkd
     )
-    namespace = f"{dataset}/" if grouped else ""
+    namespace = f"{dataset}/" if grouped or official else ""
     for step, (seed, mode, label, directory, reuse) in enumerate(jobs, 1):
         is_teacher = mode == "teacher"
         uses_teacher = mode in ("logits", "dkd", *FEATURE_DISTILLATION)
@@ -217,7 +226,7 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
             continue
         print(f"\n[{step}/{len(plan)}] {dataset} | {label} | seed={seed}", flush=True)
         pool = "peak" if mode == "peak" else "fixed"
-        settings = [dataset_option, f"part_pool={pool}", f"seed={seed}"]
+        settings = [*options, f"part_pool={pool}", f"seed={seed}"]
         if is_teacher:
             settings.append("low=56")
         elif uses_teacher:
@@ -227,7 +236,7 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
         if uses_teacher:
             expected["teacher"] = teacher_record
         try:
-            if reuse and not (directory / "val" / "evaluation.json").is_file():
+            if reuse and not (directory / split / "evaluation.json").is_file():
                 raise FileNotFoundError(f"Expected a completed prior run at {directory}")
             report = run_job(
                 args,
@@ -238,7 +247,7 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
                 teacher=teacher_path if uses_teacher else None,
             )
             if is_teacher:
-                path = directory / "train" / "best.pt"
+                path = directory / "train" / ("last.pt" if official else "best.pt")
                 teacher_record = {"sha256": file_hash(path), "epoch": report["epoch"], "low": 56}
                 teacher_path = path
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
@@ -263,7 +272,7 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
             top5=metrics["top5"],
         )
         scores[seed, mode] = top1
-        if uses_teacher and (seed, "fixed") not in plan:
+        if not official and uses_teacher and (seed, "fixed") not in plan:
             previous = args.baseline / f"{dataset}-28-s{seed}-fixed" / "val"
             fixed = base_score(previous / "evaluation.json", expected)
             if fixed is not None:
@@ -273,12 +282,12 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
                         files.append((previous / name, f"{namespace}baseline/fixed-s{seed}/{name}"))
                     bundled_baselines.add(seed)
 
-        artifacts = [directory / "val" / name for name in ("evaluation.json", "predictions.npz")]
+        artifacts = [directory / split / name for name in ("evaluation.json", "predictions.npz")]
         artifacts += sorted((directory / "train").glob("epoch-*.json"))
         files.extend(
             (path, f"{namespace}{label}/{path.relative_to(directory)}") for path in artifacts
         )
-        action = "REUSED" if reuse else "BEST"
+        action = "REUSED" if reuse else ("FINAL TEST" if official else "BEST")
         print(
             f"  {action} | epoch={report['epoch']:02d} | Top-1={top1:.2f}% ({correct}/{metrics['n']})"
             f" | Top-5={metrics['top5']:.2f}%",
@@ -294,6 +303,47 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None):
             if mode == "parts" and (seed, "shuffled") in scores:
                 row["delta_shuffled"] = row["top1"] - scores[seed, "shuffled"]
     return rows, files
+
+
+def run_official(args, out):
+    roots = {
+        "cub": args.root,
+        "dogs": args.dogs_root,
+        "cars": args.cars_root,
+        "nabirds": args.nabirds_root,
+    }
+    seeds = (1, 2, 3)
+    arms = ("peak", "logits", "dkd")
+    plan = [(1, "teacher")] + [(s, arm) for s in seeds for arm in arms]
+    rows, files = [], []
+    for name, root in roots.items():
+        subset, artifacts = run_suite(args, name, root, plan, out / name, official=True)
+        rows.extend(subset)
+        files.extend(artifacts)
+        for arm in arms:
+            done = [r for r in subset if r.get("mode") == arm and r["status"] == "completed"]
+            if len(done) != len(seeds):
+                continue
+            rep = [read_json(out / name / r["run"] / "test" / "evaluation.json") for r in done]
+            path = out / name / f"{arm}-published.md"
+            try:
+                table = compare(rep)
+            except ValueError as exc:
+                rows.append(
+                    {
+                        "dataset": name,
+                        "run": f"{arm} paper comparison",
+                        "seed": "—",
+                        "status": "failed",
+                        "reason": str(exc),
+                    }
+                )
+                print(f"{name} | {arm} | paper comparison failed | {exc}", flush=True)
+                continue
+            path.write_text(table, encoding="utf-8")
+            files.append((path, f"{name}/{path.name}"))
+    gaps = paired_comparisons(rows, dict.fromkeys(roots, seeds), "dkd", ("logits", "peak"))
+    return rows, files, gaps
 
 
 def run_cub_dogs(args, out):
@@ -339,6 +389,11 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--previous", type=Path, help="Prior batch directory for reused runs")
     batch = parser.add_mutually_exclusive_group()
+    batch.add_argument(
+        "--official",
+        action="store_true",
+        help="Four datasets, full training split, final-epoch official tests",
+    )
     batch.add_argument("--follow-up", action="store_true", help="CUB shuffle plus Dog-S ablations")
     batch.add_argument(
         "--repeat-dogs", action="store_true", help="Repeat four Dog-S arms at seeds 2 and 3"
@@ -379,7 +434,17 @@ def main():
             f"RP-281 metadata | {readiness['status']} | {readiness.get('reason', args.rp281_root)}",
             flush=True,
         )
-    if args.transfer or args.decouple:
+    if args.official:
+        out = args.out or Path("runs/transfg-round10")
+        if readiness is not None and not args.dry_run:
+            out.mkdir(parents=True, exist_ok=True)
+            readiness = inspect_layout(args.rp281_root, out, readiness)
+            write_json(out / "rp281-manifest.json", readiness)
+            print(
+                f"RP-281 layout | {readiness['status']} | {out / 'rp281-manifest.json'}", flush=True
+            )
+        rows, files, comparisons = run_official(args, out)
+    elif args.transfer or args.decouple:
         out = args.out or Path("runs/transfg-round8" if args.decouple else "runs/transfg-round7")
         roots = {"cars": args.cars_root, "nabirds": args.nabirds_root}
         rows, files = [], []
@@ -452,6 +517,9 @@ def main():
         report = out / "rp281-manifest.json"
         write_json(report, readiness)
         files.append((report, report.name))
+        if readiness.get("candidate"):
+            name = readiness["candidate"]
+            files.append((out / name, name))
         comparisons.extend(["", f"RP-281 metadata | {readiness['status']} | {report.name}"])
     bundle(
         out,
@@ -459,6 +527,7 @@ def main():
         files,
         summarize_seeds=args.repeat_dogs,
         extra_lines=comparisons,
+        official=args.official,
     )
     if any(row["status"] != "completed" for row in rows):
         raise SystemExit(1)

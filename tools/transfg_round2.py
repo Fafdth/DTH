@@ -6,12 +6,14 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from zipfile import ZIP_DEFLATED, ZipFile
 
+import numpy as np
 import torch
 
 from lrfgvc.config import Config, config
+from lrfgvc.data import fingerprint
 from lrfgvc.engine import prepare
 
 PLAN = [
@@ -31,8 +33,10 @@ def read_json(path):
 
 
 def run_job(args, directory, root, overrides, expected, *, teacher=None):
-    train, val = directory / "train", directory / "val"
-    report = val / "evaluation.json"
+    official = expected["config"]["val_fraction"] == 0
+    split = "test" if official else "val"
+    train, evaluation = directory / "train", directory / split
+    report = evaluation / "evaluation.json"
     directory.mkdir(parents=True, exist_ok=True)
     common = [
         "--root",
@@ -57,8 +61,9 @@ def run_job(args, directory, root, overrides, expected, *, teacher=None):
                     record = json.loads(line)
                     epoch = record["epoch"]
                     if epoch == 1 or epoch % 5 == 0 or epoch == expected["config"]["epochs"]:
-                        score = record["val"]["top1"]
-                        print(f"  epoch {epoch:02d} | val Top-1 {score:.2f}%", flush=True)
+                        phase = "train" if official else "val"
+                        score = record[phase]["top1"]
+                        print(f"  epoch {epoch:02d} | {phase} Top-1 {score:.2f}%", flush=True)
             if p.wait():
                 raise subprocess.CalledProcessError(p.returncode, cmd)
 
@@ -68,12 +73,45 @@ def run_job(args, directory, root, overrides, expected, *, teacher=None):
             if record[key] != value:
                 raise ValueError(f"{directory}: mismatched {key}. Use a new --out directory.")
 
-    if report.is_file():
+    def checked_report():
         saved = read_json(report)
         check_identity(saved)
-        if not (val / "predictions.npz").is_file() or saved["split"] != "val":
-            raise ValueError(f"{directory}: incomplete validation artifacts")
+        if not (evaluation / "predictions.npz").is_file() or saved["split"] != split:
+            raise ValueError(f"{directory}: incomplete {split} artifacts")
+        if official and (
+            saved["epoch"] != expected["config"]["epochs"]
+            or saved["metrics"]["n"] != expected["data"]["test"]
+        ):
+            raise ValueError(f"{directory}: expected final epoch and complete official test split")
+        if official:
+            with np.load(evaluation / "predictions.npz", allow_pickle=False) as arrays:
+                paths, labels, top5 = (arrays[k] for k in ("paths", "labels", "top5"))
+            n = saved["metrics"]["n"]
+            if (
+                paths.shape != (n,)
+                or labels.shape != (n,)
+                or top5.shape != (n, min(5, len(saved["data"]["labels"])))
+            ):
+                raise ValueError(f"{directory}: mismatched test prediction dimensions")
+            rows = [
+                (p, label, "test") for p, label in zip(paths.tolist(), labels.tolist(), strict=True)
+            ]
+            if fingerprint(rows) != saved["data"]["test_sha256"]:
+                raise ValueError(
+                    f"{directory}: prediction paths or labels differ from the official test split"
+                )
+            hits = top5 == labels[:, None]
+            if not np.allclose(
+                [100 * hits[:, 0].mean(), 100 * hits.any(1).mean()],
+                [saved["metrics"]["top1"], saved["metrics"]["top5"]],
+                atol=1e-8,
+                rtol=0,
+            ):
+                raise ValueError(f"{directory}: prediction accuracy differs from the test report")
         return saved
+
+    if report.is_file():
+        return checked_report()
     metadata = train / "metadata.json"
     if metadata.is_file():
         check_identity(read_json(metadata))
@@ -85,19 +123,26 @@ def run_job(args, directory, root, overrides, expected, *, teacher=None):
                 raise ValueError(f"{directory}: missing training metadata")
             options += ["--resume"]
         else:
+            if (
+                train.is_dir()
+                and any(train.iterdir())
+                and all(
+                    p.name in {"metadata.tmp", "metadata.json", "last.tmp"} for p in train.iterdir()
+                )
+            ):
+                # Preserve a first-epoch interruption before any recoverable checkpoint.
+                backup = Path(mkdtemp(prefix="before-first-checkpoint-", dir=directory))
+                train.rename(backup / "train")
             options += ["--config", CONFIG, "--weights", str(args.weights), "--set", *overrides]
         if teacher is not None:
             options += ["--teacher", str(teacher)]
         launch("train", options)
     with TemporaryDirectory(prefix=".eval-", dir=directory) as temporary:
-        result = Path(temporary) / "val"
-        launch(
-            "eval", ["--split", "val", "--checkpoint", str(train / "best.pt"), "--out", str(result)]
-        )
-        result.rename(val)
-    saved = read_json(report)
-    check_identity(saved)
-    return saved
+        result = Path(temporary) / split
+        checkpoint = train / ("last.pt" if official else "best.pt")
+        launch("eval", ["--split", split, "--checkpoint", str(checkpoint), "--out", str(result)])
+        result.rename(evaluation)
+    return checked_report()
 
 
 def main():
