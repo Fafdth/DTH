@@ -1,6 +1,10 @@
 """Describe a supplied RP-281 split. Never assign images to new splits."""
 
 import csv
+import hashlib
+import re
+from collections import defaultdict
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -77,4 +81,132 @@ def inspect_layout(root, out, readiness):
             )
     except (OSError, ValueError, csv.Error) as exc:
         result["layout_error"] = str(exc)
+    return result
+
+
+def list_rows(root, split, annotation, diagnostics):
+    """Resolve paths against only the directories associated with this explicit list."""
+    split_dirs = ("train",) if split == "train" else ("test", "val")
+    dirs = [root / name for name in split_dirs if (root / name).is_dir()]
+    looks_like_image = r".+\.(?:jpe?g|png|bmp|webp|tiff?)"
+    by_name = None
+    with annotation.open(encoding="utf-8-sig") as stream:
+        for line_no, line in enumerate(stream, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if len(diagnostics) < 3:
+                diagnostics.append(line[:300])
+            line = line.replace("\\", "/")
+            match = re.fullmatch(f"({looks_like_image})\\s+(\\S+)", line, re.I)
+            if match:
+                raw, label = match.groups()
+            else:
+                match = re.fullmatch(f"(\\d+)\\s+({looks_like_image})", line, re.I)
+                if match:
+                    label, raw = match.groups()
+                elif re.fullmatch(looks_like_image, line, re.I):
+                    raw, label = line, None
+                else:
+                    raise ValueError(
+                        f"{annotation.name}:{line_no}: expected an image path and optional class label"
+                    )
+            rel = Path(raw)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"{annotation.name}:{line_no}: expected a relative path: {raw}")
+            if rel.parts[0] == root.name:
+                rel = rel.relative_to(root.name)
+            if rel.parts[0] in {"train", "val", "test"}:
+                if rel.parts[0] not in split_dirs:
+                    raise ValueError(
+                        f"{annotation.name}:{line_no}: conflicting split prefix: {raw}"
+                    )
+                prefix = root / rel.parts[0]
+                rel = Path(*rel.parts[1:])
+                search = [prefix] if prefix.is_dir() else dirs
+            else:
+                search = dirs
+            matches = [folder / rel for folder in search if (folder / rel).is_file()]
+            if not matches and len(rel.parts) == 1:
+                if by_name is None:
+                    by_name = defaultdict(list)
+                    for folder in dirs:
+                        for candidate in folder.rglob("*"):
+                            if candidate.is_file():
+                                by_name[candidate.name].append(candidate)
+                matches = [p for p in by_name[rel.name] if any(p.is_relative_to(d) for d in search)]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"{annotation.name}:{line_no}: {len(matches)} matching files for {raw}"
+                )
+            path = matches[0]
+            if label is None and path.parent in dirs:
+                raise ValueError(f"{annotation.name}:{line_no}: class label needed for {raw}")
+            yield (
+                path.relative_to(root).as_posix(),
+                label or path.parent.name,
+                split,
+                label is not None,
+            )
+
+
+def listed_manifest(root, out):
+    """Use the provided split lists or an existing manifest and retain a trace of the inputs."""
+    root, out = Path(root).resolve(), Path(out)
+    result = {"status": "pending", "root": str(root), "list_samples": {}, "source_sha256": {}}
+    try:
+        original = root / "rp281.csv"
+        sources = [root / "datalist" / f"{split}_list.txt" for split in ("train", "test")]
+        with TemporaryDirectory(dir=out) as scratch:
+            candidate = Path(scratch) / "rp281.csv"
+            if any(p.is_file() for p in sources) or not original.is_file():
+                styles = set()
+                with candidate.open("w", encoding="utf-8", newline="") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(["path", "label", "split"])
+                    for split, path in zip(("train", "test"), sources, strict=True):
+                        key = path.relative_to(root).as_posix()
+                        result["source_sha256"][key] = hashlib.sha256(path.read_bytes()).hexdigest()
+                        result["list_samples"][key] = []
+                        for name, label, group, explicit in list_rows(
+                            root, split, path, result["list_samples"][key]
+                        ):
+                            styles.add(explicit)
+                            writer.writerow([name, label, group])
+                if len(styles) != 1:
+                    raise ValueError(
+                        "Class labels must be explicit throughout or directory-derived throughout"
+                    )
+                result["label_source"] = "list" if True in styles else "class directory"
+            else:
+                candidate.write_bytes(original.read_bytes())
+            rows, classes = records(root, "rp281", candidate)
+            if original.is_file():
+                result["source_sha256"][original.name] = hashlib.sha256(
+                    original.read_bytes()
+                ).hexdigest()
+                if records(root, "rp281") != (rows, classes):
+                    raise ValueError("rp281.csv disagrees with the supplied train/test lists")
+            digest = fingerprint(rows)
+            name = f"rp281-split-{digest[:12]}.csv"
+            candidate.replace(out / name)
+            result.update(
+                status="checked",
+                candidate=name,
+                rows_sha256=digest,
+                classes=len(classes),
+                train=sum(s == "train" for _, _, s in rows),
+                test=sum(s == "test" for _, _, s in rows),
+            )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, csv.Error) as exc:
+        result["reason"] = str(exc)
+        result["image_path_samples"] = {}
+        for name in ("train", "val", "test"):
+            folder = root / name
+            if folder.is_dir():
+                paths = (p.relative_to(root).as_posix() for p in folder.rglob("*") if p.is_file())
+                try:
+                    result["image_path_samples"][name] = list(islice(paths, 3))
+                except OSError as detail:
+                    result["image_path_samples"][name] = [str(detail)]
     return result

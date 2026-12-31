@@ -47,6 +47,9 @@ def run_job(args, directory, root, overrides, expected, *, teacher=None):
         str(args.workers),
     ]
 
+    if getattr(args, "manifest", None) is not None:
+        common.extend(["--manifest", str(args.manifest)])
+
     def launch(command, options):
         log = directory / f"{command}.log"
         print(f"  {command} | log {log}", flush=True)

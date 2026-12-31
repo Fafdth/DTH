@@ -23,6 +23,7 @@ def compare(reports):
             "patch_stride": 16,
             "part_pool": "peak",
             "distill": "off",
+            "teacher_train_low": 0,
             **r["config"],
         }
         dataset = c["dataset"]
@@ -30,6 +31,7 @@ def compare(reports):
             r["split"] != "test"
             or c["val_fraction"] != 0
             or r["epoch"] != c["epochs"]
+            or c["teacher_train_low"]
             or c["tiny"]
             or r["data"]["custom"]
             or r["metrics"]["n"] != COUNTS[dataset][2]

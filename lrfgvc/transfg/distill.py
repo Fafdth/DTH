@@ -17,10 +17,11 @@ def load_teacher(cfg, data, path, device):
         checkpoint = torch.load(stream, weights_only=True, map_location="cpu")
     teacher_cfg = Config(**checkpoint["config"]).validate()
     geometry = ("arch", "dataset", "size", "short", "method", "patch_stride", "tiny")
+    teacher_low = teacher_cfg.teacher_train_low or teacher_cfg.low
     if (
         checkpoint["data"] != data
         or any(getattr(cfg, key) != getattr(teacher_cfg, key) for key in geometry)
-        or teacher_cfg.low != cfg.second
+        or teacher_low != cfg.second
         or teacher_cfg.distill != "off"
     ):
         raise ValueError(
@@ -29,7 +30,7 @@ def load_teacher(cfg, data, path, device):
     teacher = teacher_cfg.build(len(data["labels"]))
     teacher.load_state_dict(checkpoint["model"])
     teacher.requires_grad_(False).eval().to(device)
-    return teacher, {"sha256": digest, "epoch": checkpoint["epoch"], "low": teacher_cfg.low}
+    return teacher, {"sha256": digest, "epoch": checkpoint["epoch"], "low": teacher_low}
 
 
 def decoupled_kl(s_logits, t_logits, labels, temperature):

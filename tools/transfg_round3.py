@@ -14,7 +14,7 @@ from lrfgvc.data import fingerprint, records
 from lrfgvc.engine import prepare, write_json
 
 from .compare import compare
-from .rp281_layout import inspect_layout
+from .rp281_layout import inspect_layout, listed_manifest
 from .transfg_round2 import CONFIG, read_json, run_job
 
 PLAN = [(1, "teacher"), (2, "logits"), (2, "parts"), (2, "shuffled"), (3, "logits"), (3, "parts")]
@@ -167,7 +167,9 @@ def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=(), official=
 def run_suite(args, dataset, root, plan, out, previous_runs=None, *, official=False):
     args.root = root
     previous_runs = previous_runs or {}
-    options = [f"dataset={dataset}"]
+    student_low = 56 if dataset == "rp281" else 28
+    teacher_low = 2 * student_low
+    options = [f"dataset={dataset}", f"low={student_low}"]
     split = "test" if official else "val"
     if official:
         options.append("val_fraction=0.0")
@@ -192,13 +194,19 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None, *, official=Fa
     )
     jobs = []
     for step, (seed, mode) in enumerate(plan, 1):
-        low = 56 if mode == "teacher" else 28
-        label = "teacher-56" if mode == "teacher" else f"student-28-s{seed}-{mode}"
+        low = teacher_low if mode == "teacher" else student_low
+        label = (
+            f"teacher-{teacher_low}"
+            if mode == "teacher"
+            else f"student-{student_low}-s{seed}-{mode}"
+        )
+        if dataset == "rp281" and mode == "teacher":
+            label += "-test56"
         directory = previous_runs.get((seed, mode), out) / label
         reuse = (seed, mode) in previous_runs or (directory / split / "evaluation.json").is_file()
         jobs.append((seed, mode, label, directory, reuse))
         print(
-            f"Queue {step}/{len(plan)} | {mode} | seed={seed} | {low}→224 | "
+            f"Queue {step}/{len(plan)} | {label} | train {low}→224 | "
             f"{'reuse' if reuse else 'train'}",
             flush=True,
         )
@@ -228,9 +236,10 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None, *, official=Fa
         pool = "peak" if mode == "peak" else "fixed"
         settings = [*options, f"part_pool={pool}", f"seed={seed}"]
         if is_teacher:
-            settings.append("low=56")
+            field = "teacher_train_low" if dataset == "rp281" else "low"
+            settings.append(f"{field}={teacher_low}")
         elif uses_teacher:
-            settings.extend(["second=56", f"distill={mode}"])
+            settings.extend([f"second={teacher_low}", f"distill={mode}"])
         cfg = config(CONFIG, settings)
         expected = {"config": vars(cfg), "data": data, "source": args.source}
         if uses_teacher:
@@ -248,7 +257,11 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None, *, official=Fa
             )
             if is_teacher:
                 path = directory / "train" / ("last.pt" if official else "best.pt")
-                teacher_record = {"sha256": file_hash(path), "epoch": report["epoch"], "low": 56}
+                teacher_record = {
+                    "sha256": file_hash(path),
+                    "epoch": report["epoch"],
+                    "low": teacher_low,
+                }
                 teacher_path = path
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             row.update(status="failed", reason=str(exc))
@@ -305,7 +318,7 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None, *, official=Fa
     return rows, files
 
 
-def run_official(args, out):
+def run_official(args, out, *, rp281=False):
     roots = {
         "cub": args.root,
         "dogs": args.dogs_root,
@@ -313,7 +326,9 @@ def run_official(args, out):
         "nabirds": args.nabirds_root,
     }
     seeds = (1, 2, 3)
-    arms = ("peak", "logits", "dkd")
+    if rp281:
+        roots = {"rp281": args.rp281_root}
+    arms = ("peak", "fixed", "logits", "dkd") if rp281 else ("peak", "logits", "dkd")
     plan = [(1, "teacher")] + [(s, arm) for s in seeds for arm in arms]
     rows, files = [], []
     for name, root in roots.items():
@@ -342,7 +357,8 @@ def run_official(args, out):
                 continue
             path.write_text(table, encoding="utf-8")
             files.append((path, f"{name}/{path.name}"))
-    gaps = paired_comparisons(rows, dict.fromkeys(roots, seeds), "dkd", ("logits", "peak"))
+    controls = ("logits", "fixed", "peak") if rp281 else ("logits", "peak")
+    gaps = paired_comparisons(rows, dict.fromkeys(roots, seeds), "dkd", controls)
     return rows, files, gaps
 
 
@@ -394,6 +410,9 @@ def main():
         action="store_true",
         help="Four datasets, full training split, final-epoch official tests",
     )
+    batch.add_argument(
+        "--rp281", action="store_true", help="RP-281 real 56→224, four paired arms and one teacher"
+    )
     batch.add_argument("--follow-up", action="store_true", help="CUB shuffle plus Dog-S ablations")
     batch.add_argument(
         "--repeat-dogs", action="store_true", help="Repeat four Dog-S arms at seeds 2 and 3"
@@ -422,19 +441,47 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.rp281 and args.rp281_root is None:
+        args.rp281_root = Path("dataset/RP_281")
     args.manifest, args.custom = None, False
     args.source = "google-npz:" + file_hash(args.weights)
     if not args.dry_run and args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA is unavailable. Run on a GPU node with your training environment.")
     cub_root = args.root
     comparisons = []
-    readiness = check_rp281(args.rp281_root) if args.rp281_root is not None else None
+    readiness = (
+        check_rp281(args.rp281_root) if args.rp281_root is not None and not args.rp281 else None
+    )
     if readiness is not None:
         print(
             f"RP-281 metadata | {readiness['status']} | {readiness.get('reason', args.rp281_root)}",
             flush=True,
         )
-    if args.official:
+    if args.rp281:
+        out = args.out or Path("runs/transfg-round11")
+        out.mkdir(parents=True, exist_ok=True)
+        readiness = listed_manifest(args.rp281_root, out)
+        report = out / "rp281-manifest.json"
+        write_json(report, readiness)
+        print(
+            f"RP-281 split | {readiness['status']} | {readiness.get('reason', report)}", flush=True
+        )
+        if readiness["status"] != "checked":
+            reason = readiness["reason"]
+            rows = [
+                dict(dataset="rp281", run="split check", seed="—", status="failed", reason=reason)
+            ]
+            bundle(
+                out,
+                rows,
+                [(report, report.name)],
+                extra_lines=[f"RP-281 split check failed | {reason}"],
+                official=True,
+            )
+            raise SystemExit(1)
+        args.manifest = out / readiness["candidate"]
+        rows, files, comparisons = run_official(args, out, rp281=True)
+    elif args.official:
         out = args.out or Path("runs/transfg-round10")
         if readiness is not None and not args.dry_run:
             out.mkdir(parents=True, exist_ok=True)
@@ -527,7 +574,7 @@ def main():
         files,
         summarize_seeds=args.repeat_dogs,
         extra_lines=comparisons,
-        official=args.official,
+        official=args.official or args.rp281,
     )
     if any(row["status"] != "completed" for row in rows):
         raise SystemExit(1)

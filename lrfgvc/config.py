@@ -45,6 +45,7 @@ class Config:
     patch_stride: int = 16
     part_pool: str = "peak"
     distill: str = "off"
+    teacher_train_low: int = 0
 
     def validate(self):
         # Catch quoted numerals, typos and YAML truthy strings before launching a run.
@@ -58,6 +59,14 @@ class Config:
             raise ValueError("Check low, size (multiple of 16), short")
         if self.dataset == "rp281" and (self.low != 56 or self.size != 224):
             raise ValueError("Use the real test protocol RP-281 56 -> 224")
+        if self.teacher_train_low and (
+            self.dataset != "rp281"
+            or self.arch != "transfg"
+            or self.teacher_train_low != 112
+            or self.distill != "off"
+            or self.second
+        ):
+            raise ValueError("teacher_train_low=112 is for the RP-281 training teacher only")
         if (
             not 0 <= self.shift <= 0.5
             or not 0 <= self.second <= self.size

@@ -81,7 +81,7 @@ def dataset(args, cfg, rows, training=False, official_test=False):
         rows,
         cfg.size,
         cfg.short,
-        cfg.low,
+        cfg.teacher_train_low if training and cfg.teacher_train_low else cfg.low,
         training,
         cfg.second if training else 0,
         cfg.shift if training else 0,
