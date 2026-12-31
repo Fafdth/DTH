@@ -73,6 +73,30 @@ class OfficialBatch(unittest.TestCase):
             (root / "val" / "other" / "a.jpg").touch()
             self.assertIn("2 matching files", listed_manifest(root, out)["reason"])
 
+    def test_rp_semicolon_lists_preserve_paths_and_class_ids(self):
+        with TemporaryDirectory() as tmp, patch.dict(COUNTS, rp281=(2, 2, 2)):
+            root = Path(tmp) / "RP_281"
+            lists = root / "datalist"
+            lists.mkdir(parents=True)
+            for split, directory in (("train", "train"), ("test", "val")):
+                annotation = lists / f"{split}_list.txt"
+                annotation.write_text("brand A/photo.jpg;9\nbrand;B/photo.jpg ; 0\n")
+                for folder in ("brand A", "brand;B"):
+                    path = root / directory / folder / "photo.jpg"
+                    path.parent.mkdir(parents=True)
+                    path.touch()
+            out = Path(tmp)
+            result = listed_manifest(root, out)
+            self.assertEqual(result["status"], "checked", result)
+            self.assertEqual(result["label_source"], "list")
+            rows, labels = records(root, "rp281", out / result["candidate"])
+            self.assertEqual(labels, ["0", "9"])
+            for split, directory in (("train", "train"), ("test", "val")):
+                self.assertIn((f"{directory}/brand A/photo.jpg", 1, split), rows)
+                self.assertIn((f"{directory}/brand;B/photo.jpg", 0, split), rows)
+            (lists / "test_list.txt").write_text("brand A/photo.jpg;9;0\n")
+            self.assertIn("test_list.txt:1", listed_manifest(root, out)["reason"])
+
     def test_rp112_is_a_training_view_and_test_stays_native_56(self):
         args = SimpleNamespace(root=".")
         teacher = Config(dataset="rp281", low=56, arch="transfg", teacher_train_low=112).validate()

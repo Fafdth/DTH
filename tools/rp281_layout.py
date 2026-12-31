@@ -98,7 +98,10 @@ def list_rows(root, split, annotation, diagnostics):
             if len(diagnostics) < 3:
                 diagnostics.append(line[:300])
             line = line.replace("\\", "/")
-            match = re.fullmatch(f"({looks_like_image})\\s+(\\S+)", line, re.I)
+            # RP-281 lists use path;label. Also accept space-delimited annotations.
+            match = re.fullmatch(rf"({looks_like_image})\s*;\s*([^\s;]+)", line, re.I)
+            if match is None:
+                match = re.fullmatch(rf"({looks_like_image})\s+(\S+)", line, re.I)
             if match:
                 raw, label = match.groups()
             else:
