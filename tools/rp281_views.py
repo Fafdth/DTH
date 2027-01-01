@@ -1,6 +1,6 @@
 """RP-281 training geometry and orientation controls, in queue order."""
 
-from statistics import median
+from statistics import mean, median
 
 from PIL import Image
 
@@ -31,3 +31,52 @@ def crop_geometry(root, training_rows, short, size):
         "median_retained_pct": 100 * median(retained),
         "images_retaining_below_half": sum(value < 0.5 for value in retained),
     }
+
+
+# Full-frame confirmation changes only the sampling geometry of the training views.
+RP_FULL_METHODS = {f"full-{arm}": arm for arm in ("peak", "fixed", "logits", "dkd")}
+
+
+def prior_crop_runs(directory, seeds):
+    """Locate reusable round-11 artifacts. run_job verifies each match before use."""
+
+    def evaluated(run):
+        return all(
+            (run / "test" / name).is_file() for name in ("evaluation.json", "predictions.npz")
+        )
+
+    teacher = directory / "teacher-112-test56"
+    has_teacher = evaluated(teacher) and (teacher / "train" / "last.pt").is_file()
+    found = {(1, "teacher"): directory} if has_teacher else {}
+    for seed in seeds:
+        for arm in RP_FULL_METHODS.values():
+            if arm in ("dkd", "logits") and not has_teacher:
+                continue
+            if evaluated(directory / f"student-56-s{seed}-{arm}"):
+                found[seed, arm] = directory
+    return found
+
+
+def full_frame_summary(rows, seeds):
+    scores = {(r["mode"], r["seed"]): r["top1"] for r in rows if r["status"] == "completed"}
+    lines = [
+        "",
+        "RP-281 official test · 56→224 · final checkpoint · primary comparison: peak",
+        "| Student | Crop mean Top-1 | Full mean Top-1 | "
+        + " | ".join(f"Δ seed {s}" for s in seeds)
+        + " | Mean Δ (pp) |",
+        "|---|---:|---:|" + "---:|" * (len(seeds) + 1),
+    ]
+    for full, arm in RP_FULL_METHODS.items():
+        if any((name, s) not in scores for s in seeds for name in (full, arm)):
+            lines.append(f"| {arm} | incomplete |" + " — |" * (len(seeds) + 2))
+            continue
+        crop_scores = [scores[arm, s] for s in seeds]
+        full_scores = [scores[full, s] for s in seeds]
+        gains = [a - b for a, b in zip(full_scores, crop_scores, strict=True)]
+        lines.append(
+            f"| {arm} | {mean(crop_scores):.2f}% | {mean(full_scores):.2f}% | "
+            + " | ".join(f"{v:+.2f}" for v in gains)
+            + f" | {mean(gains):+.2f} |"
+        )
+    return lines

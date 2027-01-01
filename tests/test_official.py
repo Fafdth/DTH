@@ -13,7 +13,7 @@ from lrfgvc.config import Config
 from lrfgvc.data import COUNTS, crop, fingerprint, low_view, records
 from lrfgvc.engine import dataset, write_json
 from tools.rp281_layout import inspect_layout, listed_manifest
-from tools.rp281_views import RP_VIEWS, crop_geometry
+from tools.rp281_views import RP_VIEWS, crop_geometry, full_frame_summary, prior_crop_runs
 from tools.transfg_round2 import run_job
 
 
@@ -115,6 +115,38 @@ class OfficialBatch(unittest.TestCase):
             self.assertEqual((test.low, test.second, test.native), (56, 0, True))
         with self.assertRaises(ValueError):
             Config(dataset="rp281", arch="transfg", low=112).validate()
+
+    def test_rp_confirmation_reuse_requires_teacher_checkpoint_for_distilled_arms(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for label in ("teacher-112-test56", "student-56-s1-peak", "student-56-s1-logits"):
+                dest = root / label / "test"
+                dest.mkdir(parents=True)
+                for name in ("evaluation.json", "predictions.npz"):
+                    (dest / name).touch()
+            self.assertEqual(set(prior_crop_runs(root, (1,))), {(1, "peak")})
+            train = root / "teacher-112-test56" / "train"
+            train.mkdir()
+            (train / "last.pt").touch()
+            self.assertEqual(
+                set(prior_crop_runs(root, (1,))), {(1, "teacher"), (1, "peak"), (1, "logits")}
+            )
+
+    def test_rp_full_frame_means_require_complete_same_seed_pairs(self):
+        rows = [
+            {"mode": mode, "seed": seed, "top1": score, "status": "completed"}
+            for mode, results in (("peak", (90, 92, 94)), ("full-peak", (91, 92, 99)))
+            for seed, score in enumerate(results, 1)
+        ]
+        seeds = (1, 2, 3)
+        self.assertIn(
+            "| peak | 92.00% | 94.00% | +1.00 | +0.00 | +5.00 | +2.00 |",
+            full_frame_summary(rows, seeds),
+        )
+        rows[-1]["status"] = "failed"
+        self.assertTrue(
+            any(line.startswith("| peak | incomplete") for line in full_frame_summary(rows, seeds))
+        )
 
     def test_rp_development_views_share_validation_and_flip_draw(self):
         with TemporaryDirectory() as tmp:

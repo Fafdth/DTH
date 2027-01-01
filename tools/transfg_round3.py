@@ -16,7 +16,13 @@ from lrfgvc.engine import prepare, write_json
 
 from .compare import compare
 from .rp281_layout import inspect_layout, listed_manifest
-from .rp281_views import RP_VIEWS, crop_geometry
+from .rp281_views import (
+    RP_FULL_METHODS,
+    RP_VIEWS,
+    crop_geometry,
+    full_frame_summary,
+    prior_crop_runs,
+)
 from .transfg_round2 import CONFIG, read_json, run_job
 
 PLAN = [(1, "teacher"), (2, "logits"), (2, "parts"), (2, "shuffled"), (3, "logits"), (3, "parts")]
@@ -243,15 +249,18 @@ def run_suite(
         files.append((out / "crop-geometry.json", f"{namespace}crop-geometry.json"))
     for step, (seed, mode, label, directory, reuse) in enumerate(jobs, 1):
         is_teacher = mode == "teacher"
-        uses_teacher = mode in ("logits", "dkd", *FEATURE_DISTILLATION)
+        method = RP_FULL_METHODS.get(mode, mode)
+        uses_teacher = method in ("logits", "dkd", *FEATURE_DISTILLATION)
         row = {"dataset": dataset, "run": label, "mode": mode, "seed": seed}
         rows.append(row)
         if uses_teacher and teacher_path is None:
             row.update(status="skipped", reason="Teacher unavailable")
             continue
         print(f"\n[{step}/{len(plan)}] {dataset} | {label} | seed={seed}", flush=True)
-        pool = "peak" if mode == "peak" or view_batch else "fixed"
+        pool = "peak" if method == "peak" or view_batch else "fixed"
         settings = [*options, f"part_pool={pool}", f"seed={seed}"]
+        if mode in RP_FULL_METHODS:
+            settings.extend(["train_full_frame=true", "train_flip=true"])
         if view_batch:
             full_frame, flip = RP_VIEWS[mode]
             settings.extend([f"train_full_frame={full_frame}", f"train_flip={flip}"])
@@ -259,7 +268,7 @@ def run_suite(
             field = "teacher_train_low" if dataset == "rp281" else "low"
             settings.append(f"{field}={teacher_low}")
         elif uses_teacher:
-            settings.extend([f"second={teacher_low}", f"distill={mode}"])
+            settings.extend([f"second={teacher_low}", f"distill={method}"])
         cfg = config(CONFIG, settings)
         expected = {"config": vars(cfg), "data": data, "source": args.source}
         if uses_teacher:
@@ -328,17 +337,22 @@ def run_suite(
         )
     for row in rows:
         mode, seed = row["mode"], row["seed"]
-        if row["status"] == "completed" and mode != "teacher" and (seed, "fixed") in scores:
-            row["delta_fixed"] = row["top1"] - scores[seed, "fixed"]
-        if row["status"] == "completed" and mode in ("dkd", *FEATURE_DISTILLATION):
-            if (seed, "logits") in scores:
-                row["delta_logits"] = row["top1"] - scores[seed, "logits"]
+        prefix = "full-" if mode in RP_FULL_METHODS else ""
+        fixed, logits = (seed, prefix + "fixed"), (seed, prefix + "logits")
+        if row["status"] == "completed" and mode != "teacher" and fixed in scores:
+            row["delta_fixed"] = row["top1"] - scores[fixed]
+        if row["status"] == "completed" and RP_FULL_METHODS.get(mode, mode) in (
+            "dkd",
+            *FEATURE_DISTILLATION,
+        ):
+            if logits in scores:
+                row["delta_logits"] = row["top1"] - scores[logits]
             if mode == "parts" and (seed, "shuffled") in scores:
                 row["delta_shuffled"] = row["top1"] - scores[seed, "shuffled"]
     return rows, files
 
 
-def run_official(args, out, *, rp281=False):
+def run_official(args, out, *, rp281=False, confirm_views=False):
     roots = {
         "cub": args.root,
         "dogs": args.dogs_root,
@@ -349,13 +363,23 @@ def run_official(args, out, *, rp281=False):
     if rp281:
         roots = {"rp281": args.rp281_root}
     arms = ("peak", "fixed", "logits", "dkd") if rp281 else ("peak", "logits", "dkd")
+    paper_arms = arms
+    prior = {}
+    if confirm_views:
+        paper_arms = tuple(RP_FULL_METHODS)
+        arms = (*arms, *paper_arms)
+        prior = prior_crop_runs((args.previous or Path("runs/transfg-round11")) / "rp281", seeds)
+        print(
+            f"RP-281 confirmation | primary: full-peak vs peak | {len(prior)}/13 prior controls found | 12 full-frame students",
+            flush=True,
+        )
     plan = [(1, "teacher")] + [(s, arm) for s in seeds for arm in arms]
     rows, files = [], []
     for name, root in roots.items():
-        subset, artifacts = run_suite(args, name, root, plan, out / name, official=True)
+        subset, artifacts = run_suite(args, name, root, plan, out / name, prior, official=True)
         rows.extend(subset)
         files.extend(artifacts)
-        for arm in arms:
+        for arm in paper_arms:
             done = [r for r in subset if r.get("mode") == arm and r["status"] == "completed"]
             if len(done) != len(seeds):
                 continue
@@ -377,6 +401,12 @@ def run_official(args, out, *, rp281=False):
                 continue
             path.write_text(table, encoding="utf-8")
             files.append((path, f"{name}/{path.name}"))
+    if confirm_views:
+        gaps = full_frame_summary(rows, seeds)
+        gaps += paired_comparisons(
+            rows, {"rp281": seeds}, "full-dkd", ("full-logits", "full-fixed")
+        )
+        return rows, files, gaps
     controls = ("logits", "fixed", "peak") if rp281 else ("logits", "peak")
     gaps = paired_comparisons(rows, dict.fromkeys(roots, seeds), "dkd", controls)
     return rows, files, gaps
@@ -463,6 +493,11 @@ def main():
     batch.add_argument(
         "--rp281-views", action="store_true", help="RP-281 crop × flip on a train-only holdout"
     )
+    batch.add_argument(
+        "--rp281-confirm",
+        action="store_true",
+        help="Full training, fixed final epoch: RP-281 full-frame vs cropped training",
+    )
     batch.add_argument("--follow-up", action="store_true", help="CUB shuffle plus Dog-S ablations")
     batch.add_argument(
         "--repeat-dogs", action="store_true", help="Repeat four Dog-S arms at seeds 2 and 3"
@@ -491,7 +526,8 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    rp_batch = args.rp281 or args.rp281_views
+    rp_official = args.rp281 or args.rp281_confirm
+    rp_batch = rp_official or args.rp281_views
     if rp_batch and args.rp281_root is None:
         args.rp281_root = Path("dataset/RP_281")
     args.manifest, args.custom = None, False
@@ -509,9 +545,8 @@ def main():
             flush=True,
         )
     if rp_batch:
-        out = args.out or Path(
-            "runs/transfg-round12" if args.rp281_views else "runs/transfg-round11"
-        )
+        round_number = 13 if args.rp281_confirm else (12 if args.rp281_views else 11)
+        out = args.out or Path(f"runs/transfg-round{round_number}")
         out.mkdir(parents=True, exist_ok=True)
         readiness = listed_manifest(args.rp281_root, out)
         report = out / "rp281-manifest.json"
@@ -529,14 +564,16 @@ def main():
                 rows,
                 [(report, report.name)],
                 extra_lines=[f"RP-281 split check failed | {reason}"],
-                official=args.rp281,
+                official=rp_official,
             )
             raise SystemExit(1)
         args.manifest = out / readiness["candidate"]
         if args.rp281_views:
             rows, files, comparisons = run_rp_views(args, out)
         else:
-            rows, files, comparisons = run_official(args, out, rp281=True)
+            rows, files, comparisons = run_official(
+                args, out, rp281=True, confirm_views=args.rp281_confirm
+            )
     elif args.official:
         out = args.out or Path("runs/transfg-round10")
         if readiness is not None and not args.dry_run:
@@ -630,7 +667,7 @@ def main():
         files,
         summarize_seeds=args.repeat_dogs,
         extra_lines=comparisons,
-        official=args.official or args.rp281,
+        official=args.official or rp_official,
     )
     if any(row["status"] != "completed" for row in rows):
         raise SystemExit(1)

@@ -71,11 +71,15 @@ def compare(reports):
     if not refs:
         raise ValueError("No matching protocol in the papers")
     avg = mean(values)
+    distill_line = f"蒸馏 {c['distill']}"
+    if c["train_full_frame"]:
+        flip = "随机水平翻转" if c["train_flip"] else "保留原始朝向"
+        distill_line += f"　训练整图缩放，{flip}"
     lines = [
         f"# {dataset} · {c['low']} → {c['size']}",
         "",
         f"模型 {c['arch']}　图块步长 {c['patch_stride']}　部件聚合 {c['part_pool']}",
-        f"蒸馏 {c['distill']}",
+        distill_line,
         f"本地 Top-1 均值 {avg:.2f}%　样本标准差 "
         + (f"{stdev(values):.2f}" if len(values) > 1 else "未估计（单次）"),
         f"种子 {sorted(seeds)}　预训练 {r['source']}　训练第二视图 {c['second']}，偏移 {c['shift']}",
