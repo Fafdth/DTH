@@ -24,6 +24,9 @@ def compare(reports):
             "part_pool": "peak",
             "distill": "off",
             "teacher_train_low": 0,
+            "train_full_frame": False,
+            "train_flip": True,
+            "val_full_frame": False,
             **r["config"],
         }
         dataset = c["dataset"]

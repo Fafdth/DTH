@@ -46,6 +46,9 @@ class Config:
     part_pool: str = "peak"
     distill: str = "off"
     teacher_train_low: int = 0
+    train_full_frame: bool = False
+    train_flip: bool = True
+    val_full_frame: bool = False
 
     def validate(self):
         # Catch quoted numerals, typos and YAML truthy strings before launching a run.

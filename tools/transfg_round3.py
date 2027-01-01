@@ -5,6 +5,7 @@ import csv
 import hashlib
 import subprocess
 from pathlib import Path
+from statistics import mean
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import torch
@@ -15,6 +16,7 @@ from lrfgvc.engine import prepare, write_json
 
 from .compare import compare
 from .rp281_layout import inspect_layout, listed_manifest
+from .rp281_views import RP_VIEWS, crop_geometry
 from .transfg_round2 import CONFIG, read_json, run_job
 
 PLAN = [(1, "teacher"), (2, "logits"), (2, "parts"), (2, "shuffled"), (3, "logits"), (3, "parts")]
@@ -164,17 +166,30 @@ def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=(), official=
     print(f"\n{summary.read_text(encoding='utf-8')}\nResults ZIP | {final}")
 
 
-def run_suite(args, dataset, root, plan, out, previous_runs=None, *, official=False):
+def run_suite(
+    args, dataset, root, plan, out, previous_runs=None, *, official=False, view_batch=False
+):
     args.root = root
     previous_runs = previous_runs or {}
     student_low = 56 if dataset == "rp281" else 28
     teacher_low = 2 * student_low
     options = [f"dataset={dataset}", f"low={student_low}"]
     split = "test" if official else "val"
+    if view_batch:
+        options.extend(["val_full_frame=true", "val_fraction=0.1"])
     if official:
         options.append("val_fraction=0.0")
     try:
-        _, val, _, data = prepare(args, config(CONFIG, options))
+        cfg = config(CONFIG, options)
+        train, val, _, data = prepare(args, cfg)
+        if view_batch and not args.dry_run:
+            out.mkdir(parents=True, exist_ok=True)
+            geometry = crop_geometry(root, train, cfg.short, cfg.size)
+            write_json(out / "crop-geometry.json", geometry)
+            print(
+                f"Median crop area retained on development train: {geometry['median_retained_pct']:.1f}%",
+                flush=True,
+            )
         if not official and not val:
             raise ValueError("The batch requires a development validation split")
     except (OSError, ValueError) as exc:
@@ -223,7 +238,9 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None, *, official=Fa
         or args.decouple
         or args.repeat_dkd
     )
-    namespace = f"{dataset}/" if grouped or official else ""
+    namespace = f"{dataset}/" if grouped or official or view_batch else ""
+    if view_batch:
+        files.append((out / "crop-geometry.json", f"{namespace}crop-geometry.json"))
     for step, (seed, mode, label, directory, reuse) in enumerate(jobs, 1):
         is_teacher = mode == "teacher"
         uses_teacher = mode in ("logits", "dkd", *FEATURE_DISTILLATION)
@@ -233,8 +250,11 @@ def run_suite(args, dataset, root, plan, out, previous_runs=None, *, official=Fa
             row.update(status="skipped", reason="Teacher unavailable")
             continue
         print(f"\n[{step}/{len(plan)}] {dataset} | {label} | seed={seed}", flush=True)
-        pool = "peak" if mode == "peak" else "fixed"
+        pool = "peak" if mode == "peak" or view_batch else "fixed"
         settings = [*options, f"part_pool={pool}", f"seed={seed}"]
+        if view_batch:
+            full_frame, flip = RP_VIEWS[mode]
+            settings.extend([f"train_full_frame={full_frame}", f"train_flip={flip}"])
         if is_teacher:
             field = "teacher_train_low" if dataset == "rp281" else "low"
             settings.append(f"{field}={teacher_low}")
@@ -362,6 +382,33 @@ def run_official(args, out, *, rp281=False):
     return rows, files, gaps
 
 
+def run_rp_views(args, out):
+    seeds = (1, 2, 3)
+    plan = [(seed, mode) for seed in seeds for mode in RP_VIEWS]
+    rows, files = run_suite(args, "rp281", args.rp281_root, plan, out / "rp281", view_batch=True)
+    comparisons = [
+        "",
+        "RP-281 · train-only validation · three seeds",
+        "| Training view | Mean Top-1 | Mean Top-5 |",
+        "|---|---:|---:|",
+    ]
+    for mode in RP_VIEWS:
+        done = [r for r in rows if r.get("mode") == mode and r["status"] == "completed"]
+        if {r["seed"] for r in done} == set(seeds):
+            comparisons.append(
+                f"| {mode} | {mean(r['top1'] for r in done):.2f}% | {mean(r['top5'] for r in done):.2f}% |"
+            )
+        else:
+            comparisons.append(f"| {mode} | incomplete | — |")
+    for target, controls in (
+        ("full-flip", ("crop-flip",)),
+        ("crop-upright", ("crop-flip",)),
+        ("full-upright", ("crop-upright", "full-flip", "crop-flip")),
+    ):
+        comparisons.extend(paired_comparisons(rows, {"rp281": seeds}, target, controls))
+    return rows, files, comparisons
+
+
 def run_cub_dogs(args, out):
     history = args.previous or Path("runs")
     roots = {"cub": args.root, "dogs": args.dogs_root}
@@ -413,6 +460,9 @@ def main():
     batch.add_argument(
         "--rp281", action="store_true", help="RP-281 real 56→224, four paired arms and one teacher"
     )
+    batch.add_argument(
+        "--rp281-views", action="store_true", help="RP-281 crop × flip on a train-only holdout"
+    )
     batch.add_argument("--follow-up", action="store_true", help="CUB shuffle plus Dog-S ablations")
     batch.add_argument(
         "--repeat-dogs", action="store_true", help="Repeat four Dog-S arms at seeds 2 and 3"
@@ -441,7 +491,8 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    if args.rp281 and args.rp281_root is None:
+    rp_batch = args.rp281 or args.rp281_views
+    if rp_batch and args.rp281_root is None:
         args.rp281_root = Path("dataset/RP_281")
     args.manifest, args.custom = None, False
     args.source = "google-npz:" + file_hash(args.weights)
@@ -450,15 +501,17 @@ def main():
     cub_root = args.root
     comparisons = []
     readiness = (
-        check_rp281(args.rp281_root) if args.rp281_root is not None and not args.rp281 else None
+        check_rp281(args.rp281_root) if args.rp281_root is not None and not rp_batch else None
     )
     if readiness is not None:
         print(
             f"RP-281 metadata | {readiness['status']} | {readiness.get('reason', args.rp281_root)}",
             flush=True,
         )
-    if args.rp281:
-        out = args.out or Path("runs/transfg-round11")
+    if rp_batch:
+        out = args.out or Path(
+            "runs/transfg-round12" if args.rp281_views else "runs/transfg-round11"
+        )
         out.mkdir(parents=True, exist_ok=True)
         readiness = listed_manifest(args.rp281_root, out)
         report = out / "rp281-manifest.json"
@@ -476,11 +529,14 @@ def main():
                 rows,
                 [(report, report.name)],
                 extra_lines=[f"RP-281 split check failed | {reason}"],
-                official=True,
+                official=args.rp281,
             )
             raise SystemExit(1)
         args.manifest = out / readiness["candidate"]
-        rows, files, comparisons = run_official(args, out, rp281=True)
+        if args.rp281_views:
+            rows, files, comparisons = run_rp_views(args, out)
+        else:
+            rows, files, comparisons = run_official(args, out, rp281=True)
     elif args.official:
         out = args.out or Path("runs/transfg-round10")
         if readiness is not None and not args.dry_run:

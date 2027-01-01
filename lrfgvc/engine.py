@@ -85,7 +85,9 @@ def dataset(args, cfg, rows, training=False, official_test=False):
         training,
         cfg.second if training else 0,
         cfg.shift if training else 0,
-        native=official_test and cfg.dataset == "rp281",
+        native=(cfg.dataset == "rp281" if official_test else not training and cfg.val_full_frame),
+        train_full_frame=cfg.train_full_frame,
+        train_flip=cfg.train_flip,
         seed=cfg.seed,
         method=cfg.method,
     )

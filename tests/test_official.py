@@ -1,3 +1,4 @@
+import random
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -5,11 +6,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import torch
+from PIL import Image
 
 from lrfgvc.config import Config
-from lrfgvc.data import COUNTS, fingerprint, records
+from lrfgvc.data import COUNTS, crop, fingerprint, low_view, records
 from lrfgvc.engine import dataset, write_json
 from tools.rp281_layout import inspect_layout, listed_manifest
+from tools.rp281_views import RP_VIEWS, crop_geometry
 from tools.transfg_round2 import run_job
 
 
@@ -111,6 +115,53 @@ class OfficialBatch(unittest.TestCase):
             self.assertEqual((test.low, test.second, test.native), (56, 0, True))
         with self.assertRaises(ValueError):
             Config(dataset="rp281", arch="transfg", low=112).validate()
+
+    def test_rp_development_views_share_validation_and_flip_draw(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = Image.fromarray(
+                np.random.default_rng(9).integers(0, 256, (96, 320, 3), dtype=np.uint8)
+            )
+            image.save(root / "item.png")
+            rows = [("item.png", 0, "train")]
+            args = SimpleNamespace(root=root)
+            expected = low_view(image, 56, 224)
+            views = {}
+            for name, (full, flip) in RP_VIEWS.items():
+                cfg = Config(
+                    dataset="rp281",
+                    low=56,
+                    train_full_frame=full,
+                    train_flip=flip,
+                    val_full_frame=True,
+                )
+                views[name] = dataset(args, cfg, rows, training=True)
+                torch.testing.assert_close(dataset(args, cfg, rows)[0][0], expected)
+            flipped_epochs = set()
+            for epoch in range(8):
+                for view in views.values():
+                    view.epoch = epoch
+                output = {k: view[0][0] for k, view in views.items()}
+                torch.testing.assert_close(output["full-upright"], expected)
+                rng = random.Random(f"1/{epoch}/item.png")
+                legacy = low_view(crop(image, 224, 256, True, rng), 56, 224)
+                torch.testing.assert_close(output["crop-flip"], legacy)
+                self.assertFalse(torch.equal(output["crop-upright"], expected))
+                flipped = not torch.equal(output["full-flip"], expected)
+                flipped_epochs.add(flipped)
+                for mode in ("crop", "full"):
+                    upright = output[mode + "-upright"]
+                    torch.testing.assert_close(
+                        output[mode + "-flip"],
+                        upright.flip(-1) if flipped else upright,
+                        rtol=0,
+                        atol=0.008,
+                    )
+            self.assertEqual(flipped_epochs, {True, False})
+            info = crop_geometry(root, rows, 256, 224)
+            self.assertEqual((info["images"], info["images_retaining_below_half"]), (1, 1))
+            with self.assertRaises(ValueError):
+                crop_geometry(root, [("missing.png", 0, "test")], 256, 224)
 
     def test_rp_layout_preserves_explicit_split_and_requires_provenance(self):
         with TemporaryDirectory() as tmp, patch.dict(COUNTS, rp281=(1, 2, 1)):

@@ -161,16 +161,21 @@ def partition(rows, fraction=0.1, seed=243):
     return train, val, test
 
 
-def crop(img, size, short, training, rng):
+def resized_shape(width, height, short):
+    return round(width * short / min(width, height)), round(height * short / min(width, height))
+
+
+def crop(img, size, short, training, rng, *, full_frame=False, flip=True):
     if short < size:
         raise ValueError("Resize shorter side before cropping")
-    w, h = img.size
-    w, h = round(w * short / min(w, h)), round(h * short / min(w, h))
-    img = img.resize((w, h), Image.Resampling.BILINEAR)
+    w, h = resized_shape(*img.size, short)
+    # Draw the same crop coordinates even for full frames, so flips stay paired across arms.
     x = rng.randint(0, w - size) if training else (w - size) // 2
     y = rng.randint(0, h - size) if training else (h - size) // 2
-    img = img.crop((x, y, x + size, y + size))
-    return ImageOps.mirror(img) if training and rng.random() < 0.5 else img
+    if not full_frame:
+        img = img.resize((w, h), Image.Resampling.BILINEAR).crop((x, y, x + size, y + size))
+    mirror = training and rng.random() < 0.5
+    return ImageOps.mirror(img) if flip and mirror else img
 
 
 def low_view(img, low, size, phase=(0, 0), method="bilinear", reflect=False):
@@ -212,6 +217,8 @@ class LowImages(Dataset):
         seed=1,
         method="bilinear",
         phase=(0, 0),
+        train_full_frame=False,
+        train_flip=True,
     ):
         self.root = Path(root)
         self.rows = rows
@@ -219,10 +226,11 @@ class LowImages(Dataset):
         self.training, self.second, self.shift = training, second, shift
         self.native, self.seed, self.epoch = native, seed, 0
         self.method, self.phase = method, phase
+        self.train_full_frame, self.train_flip = train_full_frame, train_flip
         if not 0 <= shift <= 0.5 or size < low or size < second:
             raise ValueError("Bad view resolution or phase")
         if native and (training or second):
-            raise ValueError("Only RP-281 evaluation uses native views")
+            raise ValueError("Native evaluation expects one unaugmented view")
 
     def __len__(self):
         return len(self.rows)
@@ -233,7 +241,15 @@ class LowImages(Dataset):
         with Image.open(self.root / name) as src:
             image = src.convert("RGB")
         if not self.native:
-            image = crop(image, self.size, self.short, self.training, rng)
+            image = crop(
+                image,
+                self.size,
+                self.short,
+                self.training,
+                rng,
+                full_frame=self.training and self.train_full_frame,
+                flip=self.train_flip,
+            )
         x = low_view(image, self.low, self.size, self.phase, self.method)
         if self.second:
             s = self.shift
