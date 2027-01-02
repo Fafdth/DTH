@@ -24,6 +24,7 @@ def compare(reports):
             "part_pool": "peak",
             "distill": "off",
             "teacher_train_low": 0,
+            "validate_at_teacher_resolution": False,
             "train_full_frame": False,
             "train_flip": True,
             "val_full_frame": False,

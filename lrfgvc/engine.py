@@ -76,12 +76,17 @@ def prepare(args, cfg):
 
 
 def dataset(args, cfg, rows, training=False, official_test=False):
+    low = cfg.low
+    if cfg.teacher_train_low and (
+        training or (not official_test and cfg.validate_at_teacher_resolution)
+    ):
+        low = cfg.teacher_train_low
     return LowImages(
         args.root,
         rows,
         cfg.size,
         cfg.short,
-        cfg.teacher_train_low if training and cfg.teacher_train_low else cfg.low,
+        low,
         training,
         cfg.second if training else 0,
         cfg.shift if training else 0,

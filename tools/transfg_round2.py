@@ -32,9 +32,10 @@ def read_json(path):
     return json.loads(path.read_text())
 
 
-def run_job(args, directory, root, overrides, expected, *, teacher=None):
+def run_job(args, directory, root, overrides, expected, *, teacher=None, final_validation=False):
     official = expected["config"]["val_fraction"] == 0
     split = "test" if official else "val"
+    use_last = official or final_validation
     train, evaluation = directory / "train", directory / split
     report = evaluation / "evaluation.json"
     directory.mkdir(parents=True, exist_ok=True)
@@ -81,12 +82,12 @@ def run_job(args, directory, root, overrides, expected, *, teacher=None):
         check_identity(saved)
         if not (evaluation / "predictions.npz").is_file() or saved["split"] != split:
             raise ValueError(f"{directory}: incomplete {split} artifacts")
-        if official and (
+        if use_last and (
             saved["epoch"] != expected["config"]["epochs"]
-            or saved["metrics"]["n"] != expected["data"]["test"]
+            or saved["metrics"]["n"] != expected["data"][split]
         ):
-            raise ValueError(f"{directory}: expected final epoch and complete official test split")
-        if official:
+            raise ValueError(f"{directory}: expected final epoch and complete {split} split")
+        if use_last:
             with np.load(evaluation / "predictions.npz", allow_pickle=False) as arrays:
                 paths, labels, top5 = (arrays[k] for k in ("paths", "labels", "top5"))
             n = saved["metrics"]["n"]
@@ -95,13 +96,15 @@ def run_job(args, directory, root, overrides, expected, *, teacher=None):
                 or labels.shape != (n,)
                 or top5.shape != (n, min(5, len(saved["data"]["labels"])))
             ):
-                raise ValueError(f"{directory}: mismatched test prediction dimensions")
+                raise ValueError(f"{directory}: mismatched {split} prediction dimensions")
+            source_split = "test" if official else "train"
             rows = [
-                (p, label, "test") for p, label in zip(paths.tolist(), labels.tolist(), strict=True)
+                (p, label, source_split)
+                for p, label in zip(paths.tolist(), labels.tolist(), strict=True)
             ]
-            if fingerprint(rows) != saved["data"]["test_sha256"]:
+            if fingerprint(rows) != saved["data"][f"{split}_sha256"]:
                 raise ValueError(
-                    f"{directory}: prediction paths or labels differ from the official test split"
+                    f"{directory}: prediction paths or labels differ from the {split} split"
                 )
             hits = top5 == labels[:, None]
             if not np.allclose(
@@ -110,7 +113,9 @@ def run_job(args, directory, root, overrides, expected, *, teacher=None):
                 atol=1e-8,
                 rtol=0,
             ):
-                raise ValueError(f"{directory}: prediction accuracy differs from the test report")
+                raise ValueError(
+                    f"{directory}: prediction accuracy differs from the {split} report"
+                )
         return saved
 
     if report.is_file():
@@ -142,7 +147,7 @@ def run_job(args, directory, root, overrides, expected, *, teacher=None):
         launch("train", options)
     with TemporaryDirectory(prefix=".eval-", dir=directory) as temporary:
         result = Path(temporary) / split
-        checkpoint = train / ("last.pt" if official else "best.pt")
+        checkpoint = train / ("last.pt" if use_last else "best.pt")
         launch("eval", ["--split", split, "--checkpoint", str(checkpoint), "--out", str(result)])
         result.rename(evaluation)
     return checked_report()

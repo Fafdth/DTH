@@ -46,6 +46,7 @@ class Config:
     part_pool: str = "peak"
     distill: str = "off"
     teacher_train_low: int = 0
+    validate_at_teacher_resolution: bool = False
     train_full_frame: bool = False
     train_flip: bool = True
     val_full_frame: bool = False
@@ -70,6 +71,12 @@ class Config:
             or self.second
         ):
             raise ValueError("teacher_train_low=112 is for the RP-281 training teacher only")
+        if self.validate_at_teacher_resolution and (
+            not self.teacher_train_low or not self.val_fraction
+        ):
+            raise ValueError(
+                "Teacher-resolution validation requires a training teacher and a development holdout"
+            )
         if (
             not 0 <= self.shift <= 0.5
             or not 0 <= self.second <= self.size

@@ -104,7 +104,16 @@ def base_score(path, expected):
     return None
 
 
-def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=(), official=False):
+def bundle(
+    out,
+    rows,
+    files,
+    *,
+    summarize_seeds=False,
+    extra_lines=(),
+    official=False,
+    final_validation=False,
+):
     summary = out / "summary.md"
     columns = [
         (key, title)
@@ -116,6 +125,8 @@ def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=(), official=
         if any(row.get(key) is not None for row in rows)
     ]
     epoch_label = "Final epoch (test)" if official else "Best epoch"
+    if final_validation:
+        epoch_label = "Final epoch (validation)"
     lines = [
         f"| Dataset | Run | Seed | Status | {epoch_label} | Top-1 | Top-5 |"
         + "".join(f" {title} |" for _, title in columns),
@@ -173,7 +184,16 @@ def bundle(out, rows, files, *, summarize_seeds=False, extra_lines=(), official=
 
 
 def run_suite(
-    args, dataset, root, plan, out, previous_runs=None, *, official=False, view_batch=False
+    args,
+    dataset,
+    root,
+    plan,
+    out,
+    previous_runs=None,
+    *,
+    official=False,
+    view_batch=False,
+    teacher_view=None,
 ):
     args.root = root
     previous_runs = previous_runs or {}
@@ -181,7 +201,8 @@ def run_suite(
     teacher_low = 2 * student_low
     options = [f"dataset={dataset}", f"low={student_low}"]
     split = "test" if official else "val"
-    if view_batch:
+    final_validation = teacher_view is not None
+    if view_batch or final_validation:
         options.extend(["val_full_frame=true", "val_fraction=0.1"])
     if official:
         options.append("val_fraction=0.0")
@@ -222,7 +243,7 @@ def run_suite(
             else f"student-{student_low}-s{seed}-{mode}"
         )
         if dataset == "rp281" and mode == "teacher":
-            label += "-test56"
+            label += "-val112" if final_validation else "-test56"
         directory = previous_runs.get((seed, mode), out) / label
         reuse = (seed, mode) in previous_runs or (directory / split / "evaluation.json").is_file()
         jobs.append((seed, mode, label, directory, reuse))
@@ -267,6 +288,13 @@ def run_suite(
         if is_teacher:
             field = "teacher_train_low" if dataset == "rp281" else "low"
             settings.append(f"{field}={teacher_low}")
+            if final_validation:
+                settings.extend(
+                    [
+                        f"train_full_frame={teacher_view == 'full'}",
+                        "validate_at_teacher_resolution=true",
+                    ]
+                )
         elif uses_teacher:
             settings.extend([f"second={teacher_low}", f"distill={method}"])
         cfg = config(CONFIG, settings)
@@ -283,9 +311,12 @@ def run_suite(
                 settings,
                 expected,
                 teacher=teacher_path if uses_teacher else None,
+                final_validation=final_validation,
             )
             if is_teacher:
-                path = directory / "train" / ("last.pt" if official else "best.pt")
+                path = (
+                    directory / "train" / ("last.pt" if official or final_validation else "best.pt")
+                )
                 teacher_record = {
                     "sha256": file_hash(path),
                     "epoch": report["epoch"],
@@ -314,7 +345,7 @@ def run_suite(
             top5=metrics["top5"],
         )
         scores[seed, mode] = top1
-        if not official and uses_teacher and (seed, "fixed") not in plan:
+        if not official and not final_validation and uses_teacher and (seed, "fixed") not in plan:
             previous = args.baseline / f"{dataset}-28-s{seed}-fixed" / "val"
             fixed = base_score(previous / "evaluation.json", expected)
             if fixed is not None:
@@ -330,6 +361,8 @@ def run_suite(
             (path, f"{namespace}{label}/{path.relative_to(directory)}") for path in artifacts
         )
         action = "REUSED" if reuse else ("FINAL TEST" if official else "BEST")
+        if final_validation and not reuse:
+            action = "FINAL VALIDATION"
         print(
             f"  {action} | epoch={report['epoch']:02d} | Top-1={top1:.2f}% ({correct}/{metrics['n']})"
             f" | Top-5={metrics['top5']:.2f}%",
@@ -439,6 +472,59 @@ def run_rp_views(args, out):
     return rows, files, comparisons
 
 
+def run_rp_teachers(args, out):
+    seeds = (1, 2, 3)
+    rows, files = [], []
+    print(
+        "RP-281 | 2 teachers at 112 | 15 students at 56 | development holdout | final epoch",
+        flush=True,
+    )
+    for view in ("crop", "full"):
+        # The undistilled baseline is shared across both teacher groups.
+        arms = (
+            ("full-fixed", "full-logits", "full-dkd")
+            if view == "crop"
+            else ("full-logits", "full-dkd")
+        )
+        plan = [(1, "teacher")] + [(s, arm) for s in seeds for arm in arms]
+        group = f"teacher-{view}"
+        print(f"Training group | {group} | full-frame student views", flush=True)
+        chunk, artifacts = run_suite(
+            args, "rp281", args.rp281_root, plan, out / group, teacher_view=view
+        )
+        for row in chunk:
+            row["run"] = f"{group}/{row['run']}"
+            mode = row.get("mode")
+            if mode == "full-fixed":
+                row["mode"] = "no-kd"
+            elif mode is not None:
+                row["mode"] = f"{view}/{mode.removeprefix('full-')}"
+            row.pop("delta_fixed", None)
+            row.pop("delta_logits", None)
+        rows.extend(chunk)
+        files.extend((path, f"{group}/{name}") for path, name in artifacts)
+    comparisons = [
+        "",
+        "RP-281 · final validation · primary: full/logits vs crop/logits",
+        "| Student group | 3-seed mean Top-1 | 3-seed mean Top-5 |",
+        "|---|---:|---:|",
+    ]
+    for mode in ("no-kd", "crop/logits", "full/logits", "crop/dkd", "full/dkd"):
+        complete = [r for r in rows if r.get("mode") == mode and r["status"] == "completed"]
+        if {r["seed"] for r in complete} == set(seeds):
+            top1 = mean(r["top1"] for r in complete)
+            top5 = mean(r["top5"] for r in complete)
+            comparisons.append(f"| {mode} | {top1:.2f}% | {top5:.2f}% |")
+        else:
+            comparisons.append(f"| {mode} | incomplete | — |")
+    for target, controls in (
+        ("full/logits", ("crop/logits", "no-kd")),
+        ("full/dkd", ("crop/dkd", "full/logits", "no-kd")),
+    ):
+        comparisons.extend(paired_comparisons(rows, {"rp281": seeds}, target, controls))
+    return rows, files, comparisons
+
+
 def run_cub_dogs(args, out):
     history = args.previous or Path("runs")
     roots = {"cub": args.root, "dogs": args.dogs_root}
@@ -498,6 +584,11 @@ def main():
         action="store_true",
         help="Full training, fixed final epoch: RP-281 full-frame vs cropped training",
     )
+    batch.add_argument(
+        "--rp281-teachers",
+        action="store_true",
+        help="Compare cropped and full-frame teacher training on the RP-281 development holdout",
+    )
     batch.add_argument("--follow-up", action="store_true", help="CUB shuffle plus Dog-S ablations")
     batch.add_argument(
         "--repeat-dogs", action="store_true", help="Repeat four Dog-S arms at seeds 2 and 3"
@@ -527,7 +618,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     rp_official = args.rp281 or args.rp281_confirm
-    rp_batch = rp_official or args.rp281_views
+    rp_batch = rp_official or args.rp281_views or args.rp281_teachers
     if rp_batch and args.rp281_root is None:
         args.rp281_root = Path("dataset/RP_281")
     args.manifest, args.custom = None, False
@@ -546,6 +637,8 @@ def main():
         )
     if rp_batch:
         round_number = 13 if args.rp281_confirm else (12 if args.rp281_views else 11)
+        if args.rp281_teachers:
+            round_number = 14
         out = args.out or Path(f"runs/transfg-round{round_number}")
         out.mkdir(parents=True, exist_ok=True)
         readiness = listed_manifest(args.rp281_root, out)
@@ -568,7 +661,9 @@ def main():
             )
             raise SystemExit(1)
         args.manifest = out / readiness["candidate"]
-        if args.rp281_views:
+        if args.rp281_teachers:
+            rows, files, comparisons = run_rp_teachers(args, out)
+        elif args.rp281_views:
             rows, files, comparisons = run_rp_views(args, out)
         else:
             rows, files, comparisons = run_official(
@@ -668,6 +763,7 @@ def main():
         summarize_seeds=args.repeat_dogs,
         extra_lines=comparisons,
         official=args.official or rp_official,
+        final_validation=args.rp281_teachers,
     )
     if any(row["status"] != "completed" for row in rows):
         raise SystemExit(1)

@@ -116,6 +116,54 @@ class OfficialBatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             Config(dataset="rp281", arch="transfg", low=112).validate()
 
+    def test_teacher_at_112_requires_holdout_and_keeps_student_and_test_at_56(self):
+        args = SimpleNamespace(root=".")
+        settings = dict(
+            dataset="rp281", arch="transfg", low=56, teacher_train_low=112, val_full_frame=True
+        )
+        legacy = Config(**settings).validate()
+        cfg = Config(**settings, validate_at_teacher_resolution=True).validate()
+        self.assertEqual(dataset(args, legacy, []).low, 56)
+        self.assertEqual((dataset(args, cfg, []).low, dataset(args, cfg, []).native), (112, True))
+        self.assertEqual(dataset(args, cfg, [], official_test=True).low, 56)
+        with self.assertRaises(ValueError):
+            Config(**settings, validate_at_teacher_resolution=True, val_fraction=0).validate()
+        with self.assertRaises(ValueError):
+            Config(validate_at_teacher_resolution=True).validate()
+
+    def test_final_validation_checks_epoch_and_held_out_train_image_identities(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "val"
+            dest.mkdir()
+            args = SimpleNamespace(device="cpu", workers=0)
+            config = vars(Config())
+            data = {
+                "labels": ["x", "y"],
+                "val": 2,
+                "val_sha256": fingerprint([("a", 0, "train"), ("b", 1, "train")]),
+            }
+            expected = {"config": config, "data": data, "source": "fixture"}
+            report = {
+                **expected,
+                "metrics": {"n": 2, "top1": 50.0, "top5": 100.0},
+                "epoch": config["epochs"],
+                "split": "val",
+            }
+            np.savez(
+                dest / "predictions.npz", paths=["a", "b"], labels=[0, 1], top5=[[0, 1], [0, 1]]
+            )
+            write_json(dest / "evaluation.json", {**report, "epoch": 7})
+            with self.assertRaises(ValueError):
+                run_job(args, root, root, [], expected, final_validation=True)
+            write_json(dest / "evaluation.json", report)
+            self.assertEqual(run_job(args, root, root, [], expected, final_validation=True), report)
+            np.savez(
+                dest / "predictions.npz", paths=["a", "c"], labels=[0, 1], top5=[[0, 1], [0, 1]]
+            )
+            with self.assertRaises(ValueError):
+                run_job(args, root, root, [], expected, final_validation=True)
+
     def test_rp_confirmation_reuse_requires_teacher_checkpoint_for_distilled_arms(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
