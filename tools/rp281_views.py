@@ -37,22 +37,39 @@ def crop_geometry(root, training_rows, short, size):
 RP_FULL_METHODS = {f"full-{arm}": arm for arm in ("peak", "fixed", "logits", "dkd")}
 
 
+def _evaluated(run):
+    return all((run / "test" / name).is_file() for name in ("evaluation.json", "predictions.npz"))
+
+
+def prior_teacher_controls(round13, seeds):
+    """Find the original cropped teacher and its matched full-frame student controls."""
+    students = round13 / "rp281"
+    found = {}
+    for directory in (students, round13.parent / "transfg-round11" / "rp281"):
+        run = directory / "teacher-112-test56"
+        if _evaluated(run) and (run / "train" / "last.pt").is_file():
+            found[1, "teacher"] = directory
+            break
+    for seed in seeds:
+        for mode in ("full-fixed", "full-logits"):
+            if mode == "full-logits" and (1, "teacher") not in found:
+                continue
+            if _evaluated(students / f"student-56-s{seed}-{mode}"):
+                found[seed, mode] = students
+    return found
+
+
 def prior_crop_runs(directory, seeds):
     """Locate reusable round-11 artifacts. run_job verifies each match before use."""
 
-    def evaluated(run):
-        return all(
-            (run / "test" / name).is_file() for name in ("evaluation.json", "predictions.npz")
-        )
-
     teacher = directory / "teacher-112-test56"
-    has_teacher = evaluated(teacher) and (teacher / "train" / "last.pt").is_file()
+    has_teacher = _evaluated(teacher) and (teacher / "train" / "last.pt").is_file()
     found = {(1, "teacher"): directory} if has_teacher else {}
     for seed in seeds:
         for arm in RP_FULL_METHODS.values():
             if arm in ("dkd", "logits") and not has_teacher:
                 continue
-            if evaluated(directory / f"student-56-s{seed}-{arm}"):
+            if _evaluated(directory / f"student-56-s{seed}-{arm}"):
                 found[seed, arm] = directory
     return found
 

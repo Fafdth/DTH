@@ -13,7 +13,13 @@ from lrfgvc.config import Config
 from lrfgvc.data import COUNTS, crop, fingerprint, low_view, records
 from lrfgvc.engine import dataset, write_json
 from tools.rp281_layout import inspect_layout, listed_manifest
-from tools.rp281_views import RP_VIEWS, crop_geometry, full_frame_summary, prior_crop_runs
+from tools.rp281_views import (
+    RP_VIEWS,
+    crop_geometry,
+    full_frame_summary,
+    prior_crop_runs,
+    prior_teacher_controls,
+)
 from tools.transfg_round2 import run_job
 
 
@@ -179,6 +185,28 @@ class OfficialBatch(unittest.TestCase):
             self.assertEqual(
                 set(prior_crop_runs(root, (1,))), {(1, "teacher"), (1, "peak"), (1, "logits")}
             )
+
+    def test_rp_teacher_controls_find_original_teacher_and_its_full_frame_students(self):
+        with TemporaryDirectory() as tmp:
+            round13 = Path(tmp) / "transfg-round13"
+            students = round13 / "rp281"
+            original = Path(tmp) / "transfg-round11" / "rp281"
+            teacher = original / "teacher-112-test56"
+            for run in [
+                teacher,
+                students / "student-56-s1-full-fixed",
+                students / "student-56-s1-full-logits",
+                students / "student-56-s1-full-dkd",
+            ]:
+                (run / "test").mkdir(parents=True)
+                for file in ("evaluation.json", "predictions.npz"):
+                    (run / "test" / file).touch()
+            expected = {(1, "full-fixed"): students}
+            self.assertEqual(prior_teacher_controls(round13, (1, 2)), expected)
+            (teacher / "train").mkdir()
+            (teacher / "train" / "last.pt").touch()
+            expected.update({(1, "teacher"): original, (1, "full-logits"): students})
+            self.assertEqual(prior_teacher_controls(round13, (1, 2)), expected)
 
     def test_rp_full_frame_means_require_complete_same_seed_pairs(self):
         rows = [

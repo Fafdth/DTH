@@ -22,6 +22,7 @@ from .rp281_views import (
     crop_geometry,
     full_frame_summary,
     prior_crop_runs,
+    prior_teacher_controls,
 )
 from .transfg_round2 import CONFIG, read_json, run_job
 
@@ -201,7 +202,7 @@ def run_suite(
     teacher_low = 2 * student_low
     options = [f"dataset={dataset}", f"low={student_low}"]
     split = "test" if official else "val"
-    final_validation = teacher_view is not None
+    final_validation = teacher_view is not None and not official
     if view_batch or final_validation:
         options.extend(["val_full_frame=true", "val_fraction=0.1"])
     if official:
@@ -288,13 +289,10 @@ def run_suite(
         if is_teacher:
             field = "teacher_train_low" if dataset == "rp281" else "low"
             settings.append(f"{field}={teacher_low}")
+            if teacher_view is not None:
+                settings.append(f"train_full_frame={teacher_view == 'full'}")
             if final_validation:
-                settings.extend(
-                    [
-                        f"train_full_frame={teacher_view == 'full'}",
-                        "validate_at_teacher_resolution=true",
-                    ]
-                )
+                settings.append("validate_at_teacher_resolution=true")
         elif uses_teacher:
             settings.extend([f"second={teacher_low}", f"distill={method}"])
         cfg = config(CONFIG, settings)
@@ -472,25 +470,38 @@ def run_rp_views(args, out):
     return rows, files, comparisons
 
 
-def run_rp_teachers(args, out):
+def run_rp_teachers(args, out, *, official=False):
     seeds = (1, 2, 3)
     rows, files = [], []
-    print(
-        "RP-281 | 2 teachers at 112 | 15 students at 56 | development holdout | final epoch",
-        flush=True,
-    )
-    for view in ("crop", "full"):
-        # The undistilled baseline is shared across both teacher groups.
-        arms = (
-            ("full-fixed", "full-logits", "full-dkd")
-            if view == "crop"
-            else ("full-logits", "full-dkd")
+    prior = {}
+    losses = ("logits",) if official else ("logits", "dkd")
+    if official:
+        prior = prior_teacher_controls(args.previous or Path("runs/transfg-round13"), seeds)
+        print(
+            f"RP-281 | final test | primary: full/logits vs no-kd | {len(prior)}/7 prior controls found | 4 full-teacher jobs",
+            flush=True,
         )
+    else:
+        print(
+            "RP-281 | 2 teachers at 112 | 15 students at 56 | development holdout | final epoch",
+            flush=True,
+        )
+    for view in ("crop", "full"):
+        # Undistilled students serve as controls for both teacher groups.
+        arms = ["full-fixed"] if view == "crop" else []
+        arms.extend(f"full-{loss}" for loss in losses)
         plan = [(1, "teacher")] + [(s, arm) for s in seeds for arm in arms]
         group = f"teacher-{view}"
         print(f"Training group | {group} | full-frame student views", flush=True)
         chunk, artifacts = run_suite(
-            args, "rp281", args.rp281_root, plan, out / group, teacher_view=view
+            args,
+            "rp281",
+            args.rp281_root,
+            plan,
+            out / group,
+            previous_runs=prior if view == "crop" else None,
+            teacher_view=view,
+            official=official,
         )
         for row in chunk:
             row["run"] = f"{group}/{row['run']}"
@@ -502,14 +513,17 @@ def run_rp_teachers(args, out):
             row.pop("delta_fixed", None)
             row.pop("delta_logits", None)
         rows.extend(chunk)
-        files.extend((path, f"{group}/{name}") for path, name in artifacts)
+        files.extend((path, f"{group}/{name.removeprefix('rp281/')}") for path, name in artifacts)
     comparisons = [
         "",
-        "RP-281 · final validation · primary: full/logits vs crop/logits",
+        "RP-281 · final test · primary: full/logits vs no-kd"
+        if official
+        else "RP-281 · final validation · primary: full/logits vs crop/logits",
         "| Student group | 3-seed mean Top-1 | 3-seed mean Top-5 |",
         "|---|---:|---:|",
     ]
-    for mode in ("no-kd", "crop/logits", "full/logits", "crop/dkd", "full/dkd"):
+    student_modes = ["no-kd"] + [f"{view}/{loss}" for loss in losses for view in ("crop", "full")]
+    for mode in student_modes:
         complete = [r for r in rows if r.get("mode") == mode and r["status"] == "completed"]
         if {r["seed"] for r in complete} == set(seeds):
             top1 = mean(r["top1"] for r in complete)
@@ -517,11 +531,33 @@ def run_rp_teachers(args, out):
             comparisons.append(f"| {mode} | {top1:.2f}% | {top5:.2f}% |")
         else:
             comparisons.append(f"| {mode} | incomplete | — |")
-    for target, controls in (
-        ("full/logits", ("crop/logits", "no-kd")),
-        ("full/dkd", ("crop/dkd", "full/logits", "no-kd")),
-    ):
-        comparisons.extend(paired_comparisons(rows, {"rp281": seeds}, target, controls))
+    controls = ("no-kd", "crop/logits") if official else ("crop/logits", "no-kd")
+    comparisons.extend(paired_comparisons(rows, {"rp281": seeds}, "full/logits", controls))
+    if not official:
+        comparisons.extend(
+            paired_comparisons(
+                rows, {"rp281": seeds}, "full/dkd", ("crop/dkd", "full/logits", "no-kd")
+            )
+        )
+    elif not args.dry_run:
+        done = [r for r in rows if r.get("mode") == "full/logits" and r["status"] == "completed"]
+        if {r["seed"] for r in done} == set(seeds):
+            reports = [read_json(out / r["run"] / "test" / "evaluation.json") for r in done]
+            table = out / "full-teacher-logits-published.md"
+            try:
+                table.write_text(compare(reports), encoding="utf-8")
+                files.append((table, table.name))
+            except (ValueError, OSError) as exc:
+                rows.append(
+                    dict(
+                        dataset="rp281",
+                        run="paper comparison",
+                        seed="—",
+                        status="failed",
+                        reason=str(exc),
+                    )
+                )
+                comparisons.append(f"Paper comparison failed | {exc}")
     return rows, files, comparisons
 
 
@@ -589,6 +625,11 @@ def main():
         action="store_true",
         help="Compare cropped and full-frame teacher training on the RP-281 development holdout",
     )
+    batch.add_argument(
+        "--rp281-kl-confirm",
+        action="store_true",
+        help="Confirm full-teacher KL against full-frame controls on the RP-281 official test split",
+    )
     batch.add_argument("--follow-up", action="store_true", help="CUB shuffle plus Dog-S ablations")
     batch.add_argument(
         "--repeat-dogs", action="store_true", help="Repeat four Dog-S arms at seeds 2 and 3"
@@ -617,7 +658,7 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    rp_official = args.rp281 or args.rp281_confirm
+    rp_official = args.rp281 or args.rp281_confirm or args.rp281_kl_confirm
     rp_batch = rp_official or args.rp281_views or args.rp281_teachers
     if rp_batch and args.rp281_root is None:
         args.rp281_root = Path("dataset/RP_281")
@@ -639,6 +680,8 @@ def main():
         round_number = 13 if args.rp281_confirm else (12 if args.rp281_views else 11)
         if args.rp281_teachers:
             round_number = 14
+        if args.rp281_kl_confirm:
+            round_number = 15
         out = args.out or Path(f"runs/transfg-round{round_number}")
         out.mkdir(parents=True, exist_ok=True)
         readiness = listed_manifest(args.rp281_root, out)
@@ -661,8 +704,8 @@ def main():
             )
             raise SystemExit(1)
         args.manifest = out / readiness["candidate"]
-        if args.rp281_teachers:
-            rows, files, comparisons = run_rp_teachers(args, out)
+        if args.rp281_teachers or args.rp281_kl_confirm:
+            rows, files, comparisons = run_rp_teachers(args, out, official=args.rp281_kl_confirm)
         elif args.rp281_views:
             rows, files, comparisons = run_rp_views(args, out)
         else:
